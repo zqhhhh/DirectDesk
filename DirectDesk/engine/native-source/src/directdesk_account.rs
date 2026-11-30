@@ -6,13 +6,19 @@ use crate::{
 use hbb_common::{
     anyhow::anyhow,
     config::{self, Config},
+    proxy::{Proxy, ProxyScheme},
     ResultType,
 };
-use reqwest::{blocking::Client, redirect::Policy, StatusCode};
+use reqwest::{
+    blocking::{Client, Response},
+    header::RETRY_AFTER,
+    redirect::Policy,
+    StatusCode,
+};
 use serde_derive::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    fmt, fs,
+    env, fmt, fs,
     io::{self, BufRead, Read, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -38,11 +44,14 @@ use winapi::{
 };
 
 const API: &str = "https://admin.rustdesk.com";
-const TIMEOUT: Duration = Duration::from_secs(180);
+const BOOTSTRAP_LIMIT: Duration = Duration::from_secs(30);
+const POLL_LIMIT: Duration = Duration::from_secs(180);
+const REQUEST_LIMIT: Duration = Duration::from_secs(7);
+const RETRY_DELAY: Duration = Duration::from_millis(750);
 const MAX_RESPONSE: u64 = 64 * 1024;
 const MAX_CREDENTIAL: u64 = 16 * 1024;
 const USER_FILE: &str = "directdesk-public-account.bin";
-const ERROR: &str = "无法完成 GitHub 登录，请检查网络后重试。";
+const SYSTEM_PROXY: &str = "DIRECTDESK_ACCOUNT_SYSTEM_PROXY";
 const ACCOUNT_REQUIRED: &str = "公共服务器需要先用 GitHub 登录。";
 
 #[derive(Deserialize)]
@@ -73,7 +82,7 @@ enum State {
     Starting,
     Waiting(String),
     SignedIn(String),
-    Error(&'static str),
+    Error(String),
 }
 
 impl State {
@@ -123,7 +132,7 @@ pub(crate) fn run(mut input: impl BufRead, output: Output) -> ResultType<()> {
                     continue;
                 }
                 if !is_public_configuration() {
-                    flow.update(&output, State::Error("GitHub 登录适用于 RustDesk 公共服务器。"))?;
+                    flow.update(&output, State::Error("GitHub 登录适用于 RustDesk 公共服务器。".into()))?;
                     continue;
                 }
                 flow.generation = flow.generation.wrapping_add(1);
@@ -150,11 +159,11 @@ pub(crate) fn run(mut input: impl BufRead, output: Output) -> ResultType<()> {
                         // Match the stock client's bounded best-effort logout. It clears local
                         // state even when the public service is temporarily unavailable.
                         if let Some(saved) = saved {
-                            let _ = logout_remote(saved);
+                            logout_remote(saved);
                         }
                         flow.update(&output, State::SignedOut)?;
                     }
-                    Err(_) => flow.update(&output, State::Error("无法清除本机的登录记录。"))?,
+                    Err(_) => flow.update(&output, State::Error("无法清除本机的登录记录。".into()))?,
                 }
             }
             Command::Close => break,
@@ -181,111 +190,333 @@ fn current(attempt: &Arc<Mutex<Attempt>>, generation: u64) -> bool {
     attempt.lock().unwrap().generation == generation
 }
 
-fn authorize(
-    attempt: &Arc<Mutex<Attempt>>,
-    output: &Output,
-    generation: u64,
-) -> Result<(), &'static str> {
-    // Follow RustDesk's account.rs / user_model.dart flow. Keep HTTP bodies, URL
-    // query codes and access tokens out of error formatting and native logs.
-    let client = http(Duration::from_secs(10)).map_err(|_| ERROR)?;
-    let options: Vec<String> = serde_json::from_slice(
-        &read_response(client.get(format!("{API}/api/login-options")).send().map_err(|_| ERROR)?)
-            .map_err(|_| ERROR)?,
-    ).map_err(|_| ERROR)?;
-    let provider = github_provider(&options).ok_or("公共服务器当前没有提供 GitHub 登录。")?;
-    let id = Config::get_id();
-    let uuid = ui_interface::get_uuid();
-    if id.is_empty() || uuid.is_empty() || !current(attempt, generation) {
-        return Err(ERROR);
-    }
-    let response = client.post(format!("{API}/api/oidc/auth")).json(&json!({
-        "op": provider, "id": id, "uuid": uuid,
-        "deviceInfo": ui_interface::get_login_device_info(), "apiDomain": API,
-    })).send().map_err(|_| ERROR)?;
-    let auth_body = read_response(response).map_err(|_| ERROR)?;
-    let HbbHttpResponse::Data(auth) =
-        HbbHttpResponse::<AuthUrl>::parse(std::str::from_utf8(&auth_body).map_err(|_| ERROR)?)
-            .map_err(|_| ERROR)?
-    else { return Err(ERROR); };
-    if !github_url(&auth.url) || auth.code.is_empty() || auth.code.len() > 2048 {
-        return Err("公共服务器返回了无效的 GitHub 授权地址。");
-    }
-    if !publish(attempt, output, generation, State::Waiting(auth.url.into())).map_err(|_| ERROR)? {
-        return Ok(());
-    }
-    let began = Instant::now();
-    let query_url = Url::parse_with_params(
-        &format!("{API}/api/oidc/auth-query"), &[("code", &auth.code), ("id", &id), ("uuid", &uuid)],
-    ).map_err(|_| ERROR)?;
-    while current(attempt, generation) && began.elapsed() < TIMEOUT {
-        if let Ok(response) = client.get(query_url.clone()).send() {
-            if let Ok(bytes) = read_response(response) {
-                match std::str::from_utf8(&bytes).ok().and_then(|s| HbbHttpResponse::<AuthBody>::parse(s).ok()) {
-                    Some(HbbHttpResponse::Data(body)) => {
-                        if body.r#type != "access_token"
-                            || body.user.status != crate::hbbs_http::account::UserStatus::Normal
-                            || body.user.third_auth_type.as_deref().is_some_and(|op| !op.eq_ignore_ascii_case("github"))
-                            || !safe_token(&body.access_token)
-                        {
-                            return Err("公共服务器未授予可用的 GitHub 登录凭据。");
-                        }
-                        let user = body.user.name.trim().chars().filter(|c| !c.is_control()).take(80).collect::<String>();
-                        let saved = SavedAccount { token: body.access_token, user };
-                        let mut flow = attempt.lock().unwrap();
-                        if generation != flow.generation {
-                            return Ok(());
-                        }
-                        save(&saved).map_err(|_| "无法安全保存本机的登录记录。")?;
-                        flow.update(output, State::SignedIn(saved.user)).map_err(|_| ERROR)?;
-                        return Ok(());
-                    }
-                    Some(HbbHttpResponse::Error(message)) if !message.contains("No authed oidc is found") => {
-                        return Err("公共服务器未完成授权，请重新登录。");
-                    }
-                    _ => {}
-                }
-            }
+#[derive(Clone, Copy)]
+enum TlsBackend {
+    Rustls,
+    Schannel,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Failure {
+    Client,
+    Proxy,
+    Timeout,
+    Connect,
+    Transfer,
+    Http(StatusCode, Option<Duration>),
+    InvalidResponse,
+    Rejected,
+    MissingProvider,
+}
+
+impl Failure {
+    fn request(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Connect
+        } else {
+            Self::Transfer
         }
-        thread::sleep(Duration::from_secs(1));
     }
-    if !current(attempt, generation) { return Ok(()); }
-    Err("GitHub 登录已超时，请重新发起。")
+
+    fn status(response: &Response) -> Self {
+        let retry_after = response.headers().get(RETRY_AFTER).map(|value| {
+            value.to_str().ok().and_then(|s| s.trim().parse().ok())
+                .map(Duration::from_secs).unwrap_or(Duration::MAX)
+        });
+        Self::Http(response.status(), retry_after)
+    }
+
+    fn retry_get(self) -> Option<Duration> {
+        match self {
+            Self::Client | Self::Timeout | Self::Connect | Self::Transfer => Some(RETRY_DELAY),
+            Self::Http(status, retry_after)
+                if status.is_server_error()
+                    || status == StatusCode::REQUEST_TIMEOUT
+                    || status == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                Some(retry_after.unwrap_or(RETRY_DELAY).max(RETRY_DELAY))
+            }
+            _ => None,
+        }
+    }
+
+    fn retry_start(self) -> Option<Duration> {
+        match self {
+            // Connect errors precede an HTTP request. A timeout or ambiguous gateway
+            // error can follow a successful POST, so leave those to explicit retry.
+            Self::Connect => Some(RETRY_DELAY),
+            Self::Http(StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE, retry_after) => {
+                Some(retry_after.unwrap_or(RETRY_DELAY).max(RETRY_DELAY))
+            }
+            _ => None,
+        }
+    }
+
+    fn message(self, stage: &str) -> String {
+        let reason = match self {
+            Self::Client => "无法启动 HTTPS 请求",
+            Self::Proxy => "现有代理设置无法用于 HTTPS 请求",
+            Self::Timeout => "请求超时",
+            Self::Connect => "无法建立 HTTPS 连接或通过证书校验",
+            Self::Transfer => "HTTPS 传输中断",
+            Self::Http(status, _) => return format!("{stage}失败（RustDesk 服务器返回 HTTP {status_code}）。", status_code=status.as_u16()),
+            Self::InvalidResponse => "RustDesk 服务器的响应格式不符",
+            Self::Rejected => "RustDesk 服务器拒绝了请求",
+            Self::MissingProvider => return "RustDesk 公共服务器当前没有提供 GitHub 登录。".into(),
+        };
+        format!("{stage}失败（{reason}）。")
+    }
 }
 
-fn http(timeout: Duration) -> ResultType<Client> {
-    Ok(Client::builder()
-        .https_only(true)
-        .redirect(Policy::none())
-        .connect_timeout(timeout)
-        .timeout(timeout)
-        .build()?)
+fn request_time(deadline: Instant) -> Result<Duration, Failure> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Failure::Timeout);
+    }
+    Ok(remaining.min(REQUEST_LIMIT))
 }
 
-fn read_response(response: reqwest::blocking::Response) -> ResultType<Vec<u8>> {
-    // Upstream's auth-query returns JSON error bodies while authorization is pending.
-    // Reject redirects and auth failures before parsing any body.
-    let status = response.status();
-    if !status.is_success() && status != StatusCode::BAD_REQUEST && status != StatusCode::NOT_FOUND {
-        return Err(anyhow!("Unexpected public account response"));
+fn wait_retry(delay: Duration, deadline: Instant) -> bool {
+    if delay >= deadline.saturating_duration_since(Instant::now()) {
+        return false;
     }
+    thread::sleep(delay);
+    Instant::now() < deadline
+}
+
+fn read_response(response: Response) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
-    response.take(MAX_RESPONSE + 1).read_to_end(&mut bytes)?;
+    response.take(MAX_RESPONSE + 1).read_to_end(&mut bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut { Failure::Timeout } else { Failure::Transfer }
+    })?;
     if bytes.len() as u64 > MAX_RESPONSE {
-        return Err(anyhow!("Oversized public account response"));
+        return Err(Failure::InvalidResponse);
     }
     Ok(bytes)
 }
 
-fn github_provider(options: &[String]) -> Option<String> {
+fn system_proxy_url(value: &str) -> Result<Url, Failure> {
+    let authority = value.split_once("://").map(|(_, rest)| rest).ok_or(Failure::Proxy)?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.is_empty() || value.len() > 2048
+        || authority.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | '%'))
+    {
+        return Err(Failure::Proxy);
+    }
+    let url = Url::parse(value).map_err(|_| Failure::Proxy)?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() || url.port() == Some(0)
+        || !url.username().is_empty() || url.password().is_some() || url.path() != "/"
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err(Failure::Proxy);
+    }
+    Ok(url)
+}
+
+fn http(backend: TlsBackend, timeout: Duration) -> Result<Client, Failure> {
+    let builder = Client::builder()
+        .https_only(true)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent("DirectDesk/1")
+        .connect_timeout(timeout)
+        .timeout(timeout);
+    let mut builder = match backend {
+        TlsBackend::Rustls => builder.use_rustls_tls(),
+        TlsBackend::Schannel => builder.use_native_tls(),
+    };
+    if let Some(settings) = Config::get_socks() {
+        let configured = Proxy::from_conf(&settings, None).map_err(|_| Failure::Proxy)?;
+        let endpoint = match &configured.intercept {
+            ProxyScheme::Http { host, .. } => format!("http://{host}"),
+            ProxyScheme::Https { host, .. } => format!("https://{host}"),
+            ProxyScheme::Socks5 { addr, .. } => format!("socks5://{addr}"),
+        };
+        let mut proxy = reqwest::Proxy::all(endpoint).map_err(|_| Failure::Proxy)?;
+        if let Some(auth) = configured.intercept.maybe_auth() {
+            proxy = proxy.basic_auth(auth.username(), auth.password());
+        }
+        builder = builder.proxy(proxy);
+    } else {
+        // DirectDesk resolves the Windows proxy for the public account endpoint.
+        // Keep that route for all account requests, including every TLS retry.
+        match env::var(SYSTEM_PROXY) {
+            Ok(value) => {
+                let url = system_proxy_url(&value)?;
+                builder = builder.proxy(reqwest::Proxy::all(url.as_str()).map_err(|_| Failure::Proxy)?);
+            }
+            Err(env::VarError::NotPresent) => {}
+            Err(env::VarError::NotUnicode(_)) => return Err(Failure::Proxy),
+        }
+    }
+    builder.build().map_err(|_| Failure::Client)
+}
+
+// Keep discovery independent of device identity and of the browser authorization
+// transaction. Choose a verified TLS transport while only issuing idempotent GETs.
+fn discover_provider(deadline: Instant, active: impl Fn() -> bool) -> Result<(Client, String), Failure> {
+    let backends = [TlsBackend::Schannel, TlsBackend::Rustls, TlsBackend::Schannel];
+    let mut result = Failure::Timeout;
+    for (index, backend) in backends.iter().copied().enumerate() {
+        if !active() { return Err(Failure::Timeout); }
+        let discovery = (|| {
+            let client = http(backend, REQUEST_LIMIT)?;
+            let response = client.get(format!("{API}/api/login-options"))
+                .timeout(request_time(deadline)?).send().map_err(Failure::request)?;
+            if !response.status().is_success() { return Err(Failure::status(&response)); }
+            let options: Vec<String> = serde_json::from_slice(&read_response(response)?)
+                .map_err(|_| Failure::InvalidResponse)?;
+            let provider = github_provider(&options)?.ok_or(Failure::MissingProvider)?;
+            Ok((client, provider))
+        })();
+        match discovery {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                result = error;
+                if index + 1 == backends.len()
+                    || !error.retry_get().is_some_and(|delay| wait_retry(delay, deadline))
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Err(result)
+}
+
+fn start_authorization(client: &Client, payload: &Value, deadline: Instant) -> Result<AuthUrl, Failure> {
+    let response = client.post(format!("{API}/api/oidc/auth")).json(payload)
+        .timeout(request_time(deadline)?).send().map_err(Failure::request)?;
+    if !response.status().is_success() { return Err(Failure::status(&response)); }
+    let bytes = read_response(response)?;
+    match parse_account_response::<AuthUrl>(&bytes)? {
+        HbbHttpResponse::Data(auth) => Ok(auth),
+        HbbHttpResponse::Error(_) => Err(Failure::Rejected),
+        _ => Err(Failure::InvalidResponse),
+    }
+}
+
+fn query_authorization(client: &Client, url: &Url, deadline: Instant) -> Result<Option<AuthBody>, Failure> {
+    let response = client.get(url.clone()).timeout(request_time(deadline)?)
+        .send().map_err(Failure::request)?;
+    let status = response.status();
+    if !status.is_success() && status != StatusCode::BAD_REQUEST && status != StatusCode::NOT_FOUND {
+        return Err(Failure::status(&response));
+    }
+    let bytes = read_response(response)?;
+    match parse_account_response::<AuthBody>(&bytes)? {
+        HbbHttpResponse::Data(body) if status.is_success() => Ok(Some(body)),
+        HbbHttpResponse::Error(message) if message.contains("No authed oidc is found") => Ok(None),
+        HbbHttpResponse::Error(_) => Err(Failure::Rejected),
+        _ => Err(Failure::InvalidResponse),
+    }
+}
+
+fn parse_account_response<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<HbbHttpResponse<T>, Failure> {
+    let body = std::str::from_utf8(bytes).map_err(|_| Failure::InvalidResponse)?;
+    HbbHttpResponse::parse(body).map_err(|_| Failure::InvalidResponse)
+}
+
+fn authorize(
+    attempt: &Arc<Mutex<Attempt>>,
+    output: &Output,
+    generation: u64,
+) -> Result<(), String> {
+    // Follow RustDesk's account.rs / user_model.dart flow. Keep HTTP bodies, URL
+    // query codes and access tokens out of error formatting and native logs.
+    let deadline = Instant::now() + BOOTSTRAP_LIMIT;
+    let (client, provider) = discover_provider(deadline, || current(attempt, generation))
+        .map_err(|failure| failure.message("读取 GitHub 登录方式"))?;
+    let id = Config::get_id();
+    let uuid = ui_interface::get_uuid();
+    if id.is_empty() || uuid.is_empty() {
+        return Err("无法读取本机的 DirectDesk 设备身份。".into());
+    }
+    if !current(attempt, generation) { return Ok(()); }
+    let payload = json!({
+        "op": provider, "id": id, "uuid": uuid,
+        "deviceInfo": ui_interface::get_login_device_info(), "apiDomain": API,
+    });
+    let auth = start_authorization(&client, &payload, deadline).or_else(|failure| {
+        if failure.retry_start().is_some_and(|delay| wait_retry(delay, deadline))
+            && current(attempt, generation)
+        {
+            return start_authorization(&client, &payload, deadline);
+        }
+        Err(failure)
+    }).map_err(|failure| failure.message("获取 GitHub 授权地址"))?;
+    if !github_url(&auth.url) || auth.code.is_empty() || auth.code.len() > 2048 {
+        return Err("公共服务器返回了无效的 GitHub 授权地址。".into());
+    }
+    if !publish(attempt, output, generation, State::Waiting(auth.url.into()))
+        .map_err(|_| "无法传递 GitHub 授权状态。")?
+    {
+        return Ok(());
+    }
+    let deadline = Instant::now() + POLL_LIMIT;
+    let query_url = Url::parse_with_params(
+        &format!("{API}/api/oidc/auth-query"), &[("code", &auth.code), ("id", &id), ("uuid", &uuid)],
+    ).map_err(|_| "无法准备 GitHub 授权结果查询。")?;
+    let mut last_failure = None;
+    while current(attempt, generation) && Instant::now() < deadline {
+        let delay = match query_authorization(&client, &query_url, deadline) {
+            Ok(Some(body)) => return save_authorization(body, attempt, output, generation),
+            Ok(None) => {
+                last_failure = None;
+                Duration::from_secs(1)
+            }
+            Err(failure) => {
+                let Some(delay) = failure.retry_get() else {
+                    return Err(failure.message("读取 GitHub 授权结果"));
+                };
+                last_failure = Some(failure);
+                delay.max(Duration::from_secs(1))
+            }
+        };
+        if !wait_retry(delay, deadline) {
+            break;
+        }
+    }
+    if !current(attempt, generation) { return Ok(()); }
+    if let Some(failure) = last_failure {
+        return Err(failure.message("读取 GitHub 授权结果"));
+    }
+    Err("等待 GitHub 浏览器授权超时，请重新发起。".into())
+}
+
+fn save_authorization(
+    body: AuthBody,
+    attempt: &Arc<Mutex<Attempt>>,
+    output: &Output,
+    generation: u64,
+) -> Result<(), String> {
+    if body.r#type != "access_token"
+        || body.user.status != crate::hbbs_http::account::UserStatus::Normal
+        || body.user.third_auth_type.as_deref().is_some_and(|op| !op.eq_ignore_ascii_case("github"))
+        || !safe_token(&body.access_token)
+    {
+        return Err("公共服务器未授予可用的 GitHub 登录凭据。".into());
+    }
+    let user = body.user.name.trim().chars().filter(|c| !c.is_control()).take(80).collect::<String>();
+    let saved = SavedAccount { token: body.access_token, user };
+    let mut flow = attempt.lock().unwrap();
+    if generation != flow.generation { return Ok(()); }
+    save(&saved).map_err(|_| "无法安全保存本机的登录记录。")?;
+    flow.update(output, State::SignedIn(saved.user)).map_err(|_| "无法传递 GitHub 登录状态。")?;
+    Ok(())
+}
+
+fn github_provider(options: &[String]) -> Result<Option<String>, Failure> {
     #[derive(Deserialize)]
     struct Provider { name: String }
     if let Some(common) = options.iter().find_map(|option| option.strip_prefix("common-oidc/")) {
-        let providers: Vec<Provider> = serde_json::from_str(common).ok()?;
-        return providers.into_iter().map(|p| p.name).find(|name| name.eq_ignore_ascii_case("github"));
+        let providers: Vec<Provider> = serde_json::from_str(common).map_err(|_| Failure::InvalidResponse)?;
+        return Ok(providers.into_iter().map(|p| p.name).find(|name| name.eq_ignore_ascii_case("github")));
     }
-    options.iter().filter_map(|option| option.strip_prefix("oidc/"))
-        .find(|name| name.eq_ignore_ascii_case("github")).map(str::to_owned)
+    Ok(options.iter().filter_map(|option| option.strip_prefix("oidc/"))
+        .find(|name| name.eq_ignore_ascii_case("github")).map(str::to_owned))
 }
 
 fn github_url(url: &Url) -> bool {
@@ -347,17 +578,17 @@ fn local_state() -> State {
     match load() {
         Ok(Some(saved)) => State::SignedIn(saved.user),
         Ok(None) => State::SignedOut,
-        Err(_) => State::Error("无法读取本机的登录记录，可以重新授权。"),
+        Err(_) => State::Error("无法读取本机的登录记录，可以重新授权。".into()),
     }
 }
 
-fn logout_remote(saved: SavedAccount) -> ResultType<()> {
-    http(Duration::from_secs(2))?
-        .post(format!("{API}/api/logout"))
-        .bearer_auth(&saved.token)
-        .json(&json!({"id":Config::get_id(),"uuid":ui_interface::get_uuid()}))
-        .send()?;
-    Ok(())
+fn logout_remote(saved: SavedAccount) {
+    if let Ok(client) = http(TlsBackend::Rustls, Duration::from_secs(2)) {
+        let _ = client.post(format!("{API}/api/logout"))
+            .bearer_auth(&saved.token)
+            .json(&json!({"id":Config::get_id(),"uuid":ui_interface::get_uuid()}))
+            .send();
+    }
 }
 
 #[derive(Debug)]
@@ -504,5 +735,45 @@ fn dpapi(bytes: &mut [u8], encrypt: bool) -> io::Result<Vec<u8>> {
         data.fill(0);
         LocalFree(output.pbData as HLOCAL);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_distinguish_ambiguous_posts_from_safe_retries() {
+        assert_eq!(Failure::Connect.retry_start(), Some(RETRY_DELAY));
+        assert_eq!(Failure::Timeout.retry_start(), None);
+        assert_eq!(Failure::Transfer.retry_start(), None);
+        assert_eq!(Failure::Http(StatusCode::BAD_GATEWAY, None).retry_start(), None);
+        assert_eq!(Failure::Http(StatusCode::BAD_GATEWAY, None).retry_get(), Some(RETRY_DELAY));
+        assert_eq!(
+            Failure::Http(StatusCode::TOO_MANY_REQUESTS, Some(Duration::from_secs(12))).retry_start(),
+            Some(Duration::from_secs(12))
+        );
+    }
+
+    #[test]
+    fn discovery_parses_the_public_provider_list_without_device_identity() {
+        let options = vec![r#"common-oidc/[{"name":"Google"},{"name":"GitHub","icon":"github"}]"#.to_owned()];
+        assert_eq!(github_provider(&options).unwrap(), Some("GitHub".into()));
+        assert!(matches!(github_provider(&["common-oidc/[bad".into()]), Err(Failure::InvalidResponse)));
+        assert_eq!(github_provider(&["oidc/Google".into()]).unwrap(), None);
+    }
+
+    #[test]
+    fn windows_proxy_accepts_only_http_authority() {
+        for endpoint in ["http://proxy.invalid:8080", "https://proxy.invalid:443/", "http://[::1]:8080/"] {
+            assert!(system_proxy_url(endpoint).is_ok());
+        }
+        for endpoint in [
+            "http://user:secret@proxy.invalid", "http://proxy.invalid/../", "http://proxy.invalid/path",
+            "http://proxy.invalid/?x=1", "http://proxy.invalid/#fragment", "socks5://proxy.invalid:1080",
+            "http://proxy.invalid\\another", "http://proxy.invalid:0", "http://proxy.invalid//", "http://",
+        ] {
+            assert!(system_proxy_url(endpoint).is_err());
+        }
     }
 }

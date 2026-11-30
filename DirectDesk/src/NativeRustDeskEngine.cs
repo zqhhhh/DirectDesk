@@ -40,7 +40,7 @@ namespace DirectDesk
             get { return typeof(NativeRustDeskEngine).Assembly.GetManifestResourceInfo("DirectDesk.NativeEngineDigest")!=null; }
         }
 
-        internal static NativeRustDeskEngine Start(string mode)
+        internal static NativeRustDeskEngine Start(string mode,string accountSystemProxy=null)
         {
             if(mode!="controller" && mode!="receiver" && mode!="account" && mode!="probe") throw new ArgumentException("Engine mode.");
             string path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"RustDesk","DirectDeskEngine.exe");
@@ -54,12 +54,12 @@ namespace DirectDesk
                     if(!string.Equals(BitConverter.ToString(sha.ComputeHash(file)).Replace("-",""),
                         reader.ReadToEnd().Trim(),StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("原生跨网引擎校验失败。");
-                    return new NativeRustDeskEngine(path,mode);
+                    return new NativeRustDeskEngine(path,mode,accountSystemProxy);
                 }
             }
         }
 
-        private NativeRustDeskEngine(string path,string mode)
+        private NativeRustDeskEngine(string path,string mode,string accountSystemProxy)
         {
             this.mode=mode;
             var start=new ProcessStartInfo(path,mode) {
@@ -68,6 +68,9 @@ namespace DirectDesk
             };
             string profile=mode=="account" ? "controller" : mode;
             start.EnvironmentVariables["DIRECTDESK_RUST_PROFILE"]=Path.Combine(Vault.DirectoryPath,"RustEngine",profile,"config");
+            start.EnvironmentVariables.Remove("DIRECTDESK_ACCOUNT_SYSTEM_PROXY");
+            if(mode=="account" && !string.IsNullOrEmpty(accountSystemProxy))
+                start.EnvironmentVariables["DIRECTDESK_ACCOUNT_SYSTEM_PROXY"]=accountSystemProxy;
             process=Process.Start(start);
             if(process==null) throw new InvalidOperationException("无法启动原生跨网引擎。");
             try { owner=RustDeskProcess.OwnRunning(process); }

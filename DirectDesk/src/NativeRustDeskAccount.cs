@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.Net;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -42,6 +44,10 @@ namespace DirectDesk
         private bool nativeAccountSignedIn;
         private string nativeAccountNotice="登录后可使用跨网数字码";
         private readonly DispatcherTimer nativeAccountTimer=new DispatcherTimer();
+        private static readonly Uri AccountOptions=new Uri("https://admin.rustdesk.com/api/login-options");
+        private static readonly TimeSpan SystemProxyDeadline=TimeSpan.FromSeconds(8);
+        private static readonly TimeSpan AccountPreparationDeadline=TimeSpan.FromSeconds(40);
+        private static readonly TimeSpan BrowserAuthorizationDeadline=TimeSpan.FromSeconds(190);
 
         private void BindNativeRustAccount()
         {
@@ -59,8 +65,13 @@ namespace DirectDesk
                 StartNativeRustAccount(nativeAccountSignedIn ? "account-logout" : "account-start");
             });
             nativeAccountTimer.Tick+=(s,e)=>{
+                var request=nativeAccountRequest;
+                if(request==null) return;
                 if(nativeRustAccount!=null) nativeRustAccount.Send("account-cancel");
-                FinishNativeRustAccount("跨网账号请求超时，请重试。",false);
+                string message=request.Command!="account-start" ? "跨网账号请求超时，请重试。" :
+                    request.BrowserOpened ? "GitHub 授权已超时，请重新发起。" :
+                    "连接 RustDesk 授权服务超时，请稍后重试。";
+                FinishNativeRustAccount(message,false);
             };
             if(string.Equals(userDirectory,Vault.DirectoryPath,StringComparison.OrdinalIgnoreCase))
                 Window.Loaded+=(s,e)=>StartNativeRustAccount("account-status");
@@ -72,6 +83,17 @@ namespace DirectDesk
             nativeAccountSignedIn=false;
             nativeAccountNotice="跨网数字码需要 GitHub 登录";
             RefreshNativeRustAccount();
+        }
+
+        private static string ReadNativeRustAccountSystemProxy()
+        {
+            var systemProxy=WebRequest.DefaultWebProxy;
+            var proxy=systemProxy==null ? null : systemProxy.GetProxy(AccountOptions);
+            if(proxy==null || proxy.Equals(AccountOptions)) return null;
+            if(!proxy.IsAbsoluteUri || (proxy.Scheme!=Uri.UriSchemeHttp && proxy.Scheme!=Uri.UriSchemeHttps) ||
+                proxy.UserInfo.Length!=0 || proxy.AbsolutePath!="/" || proxy.Query.Length!=0 || proxy.Fragment.Length!=0)
+                throw new InvalidOperationException("Unsupported Windows proxy configuration.");
+            return proxy.GetComponents(UriComponents.SchemeAndServer,UriFormat.UriEscaped);
         }
 
         private async void StartNativeRustAccount(string command,string deviceId=null,bool relay=false)
@@ -91,23 +113,50 @@ namespace DirectDesk
             {
                 await Task.WhenAll(nativeViewerShutdown,nativeAccountShutdown);
                 if(closing || nativeAccountRequest!=request) return;
-                var engine=NativeRustDeskEngine.Start("account");
+                string systemProxy=null;
+                if(command!="account-status")
+                {
+                    try
+                    {
+                        var lookup=Task.Run(()=>ReadNativeRustAccountSystemProxy());
+                        var completed=await Task.WhenAny(lookup,Task.Delay(SystemProxyDeadline));
+                        if(closing || nativeAccountRequest!=request) return;
+                        if(completed!=lookup)
+                        {
+                            FinishNativeRustAccount("读取 Windows 代理设置超时，请重试。",false);
+                            return;
+                        }
+                        systemProxy=await lookup;
+                    }
+                    catch(Exception)
+                    {
+                        if(!closing && nativeAccountRequest==request)
+                            FinishNativeRustAccount("无法使用 Windows 代理设置，请检查系统代理。",false);
+                        return;
+                    }
+                }
+                var engine=NativeRustDeskEngine.Start("account",systemProxy);
                 nativeRustAccount=engine;
                 engine.Message+=(name,data)=>Post(()=>{
                     if(nativeRustAccount==engine) NativeRustAccountMessage(name,data);
                 });
                 engine.Closed+=reason=>Post(()=>{
-                    if(nativeRustAccount==engine) FinishNativeRustAccount("跨网账号组件已退出，请重试。",false);
+                    if(nativeRustAccount==engine) FinishNativeRustAccount(reason,false);
                 });
                 engine.Begin();
                 engine.Send(command);
-                nativeAccountTimer.Interval=command=="account-start" ? TimeSpan.FromSeconds(210) : TimeSpan.FromSeconds(20);
+                nativeAccountTimer.Interval=command=="account-start" ? AccountPreparationDeadline : TimeSpan.FromSeconds(20);
                 nativeAccountTimer.Start();
             }
-            catch(Exception)
+            catch(Exception error)
             {
                 if(!closing && nativeAccountRequest==request)
-                    FinishNativeRustAccount("无法启动跨网账号组件。",false);
+                {
+                    string message=error is FileNotFoundException || error is InvalidDataException
+                        ? "跨网组件缺失或校验失败。请重新安装 DirectDesk。"
+                        : "无法启动跨网账号组件。";
+                    FinishNativeRustAccount(message,false);
+                }
             }
         }
 
@@ -135,6 +184,9 @@ namespace DirectDesk
                     {
                         using(Process.Start(new ProcessStartInfo(authorization.AbsoluteUri) { UseShellExecute=true })) { }
                         request.BrowserOpened=true;
+                        nativeAccountTimer.Stop();
+                        nativeAccountTimer.Interval=BrowserAuthorizationDeadline;
+                        nativeAccountTimer.Start();
                         nativeAccountNotice="请在浏览器完成 GitHub 授权，然后回到直连桌面。";
                         RefreshNativeRustAccount();
                     }
