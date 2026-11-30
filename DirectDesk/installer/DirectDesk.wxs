@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.ProductCode)" Name="直连桌面 DirectDesk" Manufacturer="DirectDesk"
+           Version="$(var.AppVersion)" Language="2052" Codepage="936"
+           UpgradeCode="DB17D38C-E9C2-4D53-B438-F5B3B2F3EA61">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             SummaryCodepage="936" Description="直连桌面 Windows 64 位安装包" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="此账户已安装更新版本的直连桌面。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="mszip" />
+
+    <PropertyRef Id="WIX_IS_NETFRAMEWORK_48_OR_LATER_INSTALLED" />
+    <Condition Message="请先安装 Microsoft .NET Framework 4.8 或更高版本，再重新打开安装包。">
+      Installed OR WIX_IS_NETFRAMEWORK_48_OR_LATER_INSTALLED
+    </Condition>
+    <Icon Id="DirectDesk.ico" SourceFile="$(var.ProductIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="DirectDesk.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="DESKTOP_SHORTCUT" Secure="yes" />
+    <Property Id="SAVED_INSTALL_DIRECTORY">
+      <RegistrySearch Id="ReadSavedDirectory" Root="HKCU" Key="Software\DirectDesk\Installer"
+                      Name="InstallFolder" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="SAVED_DESKTOP_SHORTCUT">
+      <RegistrySearch Id="ReadSavedDesktopChoice" Root="HKCU" Key="Software\DirectDesk\Installer"
+                      Name="CreateDesktopShortcut" Type="raw" Win64="yes" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Action="RestoreInstallDirectory" Value="[SAVED_INSTALL_DIRECTORY]"
+                 After="AppSearch" Sequence="first">NOT INSTALLFOLDER AND SAVED_INSTALL_DIRECTORY</SetProperty>
+    <SetProperty Id="DESKTOP_SHORTCUT" Action="RestoreDesktopChoice" Value="[SAVED_DESKTOP_SHORTCUT]"
+                 After="AppSearch" Sequence="first">DESKTOP_SHORTCUT = "" AND SAVED_DESKTOP_SHORTCUT = "0"</SetProperty>
+    <SetProperty Id="DESKTOP_SHORTCUT" Action="DefaultDesktopChoice" Value="1"
+                 After="RestoreDesktopChoice" Sequence="first">DESKTOP_SHORTCUT = ""</SetProperty>
+    <SetProperty Id="DesktopShortcutChecked" Value="1" After="DefaultDesktopChoice"
+                 Sequence="ui">DESKTOP_SHORTCUT = "1"</SetProperty>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="DesktopFolder" />
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProductFolder" Name="DirectDesk">
+          <Directory Id="INSTALLFOLDER" Name="App">
+            <Component Id="Client" Guid="3DACCE34-A43E-49E6-B2A0-B10FA3520826">
+              <File Id="AppExe" Source="$(var.ReleaseDir)\DirectDesk.exe" />
+              <File Id="Crypto" Source="$(var.ReleaseDir)\BouncyCastle.Cryptography.dll" />
+              <File Id="Readme" Source="$(var.ReleaseDir)\使用说明.md" />
+              <Shortcut Id="DirectDeskStart" Directory="ProgramMenuFolder" Name="直连桌面"
+                        Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Icon="DirectDesk.ico" />
+              <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+              <RemoveFolder Id="RemoveEmptyProductFolder" Directory="ProductFolder" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\DirectDesk\Installer" Name="Client"
+                             Type="integer" Value="1" KeyPath="yes" />
+              <RegistryValue Root="HKCU" Key="Software\DirectDesk\Installer" Name="InstallFolder"
+                             Type="string" Value="[INSTALLFOLDER]" />
+              <RegistryValue Root="HKCU" Key="Software\DirectDesk\Installer" Name="CreateDesktopShortcut"
+                             Type="string" Value="[DESKTOP_SHORTCUT]" />
+            </Component>
+            <Component Id="DesktopShortcut" Guid="9FA7A7E2-09D4-4DF0-B9F6-FC5E49301FE1" Transitive="yes">
+              <Condition>DESKTOP_SHORTCUT = "1"</Condition>
+              <Shortcut Id="DirectDeskDesktop" Directory="DesktopFolder" Name="直连桌面"
+                        Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Icon="DirectDesk.ico" />
+              <RegistryValue Root="HKCU" Key="Software\DirectDesk\Installer" Name="DesktopLink"
+                             Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Directory Id="RUSTFOLDER" Name="RustDesk">
+              <Component Id="CrossNetworkClient" Guid="5BC4799E-9F44-4417-B595-0CC187069A00">
+                <File Id="RustExe" Source="$(var.ReleaseDir)\RustDesk\$(var.RustExeName)" />
+                <File Id="RustLicense" Source="$(var.ReleaseDir)\RustDesk\LICENSE.txt" />
+                <RemoveFolder Id="RemoveRustFolder" On="uninstall" />
+                <RegistryValue Root="HKCU" Key="Software\DirectDesk\Installer" Name="CrossNetwork"
+                               Type="integer" Value="1" KeyPath="yes" />
+              </Component>
+            </Directory>
+            <Directory Id="LICENSEFOLDER" Name="许可证">
+              <Component Id="Licenses" Guid="3ED6B082-2C9E-4DA3-A564-FB0CC048265C">
+                <File Id="CryptoLicense" Source="$(var.ReleaseDir)\许可证\BouncyCastle.md" />
+                <File Id="QrLicense" Source="$(var.ReleaseDir)\许可证\QRCoder-MIT.txt" />
+                <RemoveFolder Id="RemoveLicenseFolder" On="uninstall" />
+                <RegistryValue Root="HKCU" Key="Software\DirectDesk\Installer" Name="Licenses"
+                               Type="integer" Value="1" KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="DirectDesk" Title="直连桌面" Level="1">
+      <ComponentRef Id="Client" />
+      <ComponentRef Id="DesktopShortcut" />
+      <ComponentRef Id="CrossNetworkClient" />
+      <ComponentRef Id="Licenses" />
+    </Feature>
+
+    <UI>
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Microsoft YaHei UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Microsoft YaHei UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Microsoft YaHei UI" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="InstallDir" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <Dialog Id="DirectDeskOptionsDlg" Width="370" Height="270" Title="[ProductName] 安装">
+        <Control Id="Folder" Type="PathEdit" X="20" Y="85" Width="262" Height="18"
+                 Property="WIXUI_INSTALLDIR" Indirect="yes" ToolTip="输入完整的安装路径" />
+        <Control Id="Browse" Type="PushButton" X="288" Y="85" Width="62" Height="18" Text="浏览(&amp;B)…">
+          <Publish Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1">1</Publish>
+          <Publish Event="SpawnDialog" Value="BrowseDlg" Order="2">1</Publish>
+        </Control>
+        <Control Id="Shortcut" Type="CheckBox" X="20" Y="130" Width="330" Height="18"
+                 Property="DesktopShortcutChecked" CheckBoxValue="1" Text="在桌面创建「直连桌面」快捷方式(&amp;D)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="WelcomeDlg">1</Publish>
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1">1</Publish>
+          <Publish Event="DoAction" Value="WixUIValidatePath" Order="2">1</Publish>
+          <Publish Event="SpawnDialog" Value="InvalidDirDlg" Order="3">WIXUI_INSTALLDIR_VALID &lt;&gt; "1"</Publish>
+          <Publish Property="DESKTOP_SHORTCUT" Value="1" Order="4">DesktopShortcutChecked</Publish>
+          <Publish Property="DESKTOP_SHORTCUT" Value="0" Order="5">NOT DesktopShortcutChecked</Publish>
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="6">WIXUI_INSTALLDIR_VALID = "1"</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="275" Height="19" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}安装选项" />
+        <Control Id="Banner" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="FolderLabel" Type="Text" X="20" Y="66" Width="320" Height="15" Text="安装目录" />
+        <Control Id="FolderHint" Type="Text" X="20" Y="106" Width="330" Height="16" Text="可选择当前 Windows 账户有写入权限的文件夹。" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="DirectDeskOptionsDlg">NOT Installed</Publish>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg">Installed AND PATCH</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="DirectDeskOptionsDlg">NOT Installed</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg">Installed AND PATCH</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg">Installed AND NOT PATCH</Publish>
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return">1</Publish>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="可从开始菜单打开「直连桌面」。" />
+  </Product>
+</Wix>

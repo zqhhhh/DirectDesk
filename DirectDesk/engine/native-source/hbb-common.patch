@@ -1,0 +1,59 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c4424a..383e6ec 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,6 +7,7 @@ edition = "2018"
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+ [features]
++directdesk-isolated-config = []
+ default = []
+ webrtc = ["dep:webrtc"]
+ 
+diff --git a/src/config.rs b/src/config.rs
+index 9ee5cac..e98313f 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -917,6 +917,13 @@ impl Config {
+     }
+ 
+     pub fn path<P: AsRef<Path>>(p: P) -> PathBuf {
++        #[cfg(all(windows, feature = "directdesk-isolated-config"))]
++        {
++            let app_dir = APP_DIR.read().unwrap();
++            if !app_dir.is_empty() {
++                return PathBuf::from(app_dir.as_str()).join(p);
++            }
++        }
+         #[cfg(any(target_os = "android", target_os = "ios"))]
+         {
+             let mut path: PathBuf = APP_DIR.read().unwrap().clone().into();
+@@ -981,6 +988,16 @@ impl Config {
+     pub fn ipc_path(postfix: &str) -> String {
+         #[cfg(windows)]
+         {
++            #[cfg(feature = "directdesk-isolated-config")]
++            {
++                use std::hash::{Hash, Hasher};
++                let app_dir = APP_DIR.read().unwrap();
++                if !app_dir.is_empty() {
++                    let mut hash = std::collections::hash_map::DefaultHasher::new();
++                    app_dir.hash(&mut hash);
++                    return format!(r"\\.\pipe\DirectDesk.Native.{:016x}\query{}", hash.finish(), postfix);
++                }
++            }
+             // \\ServerName\pipe\PipeName
+             // where ServerName is either the name of a remote computer or a period, to specify the local computer.
+             // https://docs.microsoft.com/en-us/windows/win32/ipc/pipe-names
+@@ -1183,6 +1200,11 @@ impl Config {
+     }
+ 
+     fn get_auto_id() -> Option<String> {
++        #[cfg(all(windows, feature = "directdesk-isolated-config"))]
++        if !APP_DIR.read().unwrap().is_empty() {
++            return Some(rand::thread_rng().gen_range(1_000_000_000u32..2_000_000_000).to_string());
++        }
++
+         #[cfg(any(target_os = "android", target_os = "ios"))]
+         {
+             return Some(

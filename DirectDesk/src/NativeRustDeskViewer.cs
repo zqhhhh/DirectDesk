@@ -1,0 +1,466 @@
+using System;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+namespace DirectDesk
+{
+    internal sealed class NativeRustDeskViewer : Window
+    {
+        private const long MaxFrameBytes = 64L * 1024 * 1024;
+        private readonly NativeRustDeskEngine engine;
+        private readonly Border canvas = new Border { Background = Brushes.Black, Focusable = true, ClipToBounds = true };
+        private readonly Image image = new Image { Stretch = Stretch.Uniform, IsHitTestVisible = false };
+        private readonly CheckBox input = new CheckBox { Content = "操作键鼠", IsChecked = true, IsEnabled = false };
+        private readonly Button disconnect = Ui.Button("断开");
+        private readonly TextBlock status = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        private readonly TextBlock authenticationTitle = new TextBlock { FontSize = 19, FontWeight = FontWeights.SemiBold };
+        private readonly TextBlock passwordPrompt = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        private readonly PasswordBox password = new PasswordBox { MaxLength = 256 };
+        private readonly Border authentication = new Border { Visibility = Visibility.Collapsed };
+        private readonly HashSet<int> keys = new HashSet<int>();
+        private readonly HashSet<int> buttons = new HashSet<int>();
+        private readonly object frameGate = new object();
+        private NativeRustDeskFrame nextFrame;
+        private bool frameScheduled, renderingStopped;
+        private WriteableBitmap bitmap;
+        private bool keyboardAllowed, mouseAllowed, ended, started, engineDisposed, twoFactorRequired;
+        private int mouseX = -1, mouseY = -1;
+
+        internal NativeRustDeskViewer(NativeRustDeskEngine engine, string deviceId, bool relay)
+        {
+            if (engine == null) throw new ArgumentNullException("engine");
+            this.engine = engine;
+            Ui.StyleWindow(this);
+            Title = "异地连接 " + deviceId + " · 直连桌面";
+            FontSize = 13;
+            Width = Math.Min(1160, SystemParameters.WorkArea.Width);
+            Height = Math.Min(790, SystemParameters.WorkArea.Height);
+            MinWidth = 500;
+            MinHeight = 320;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            Content = BuildLayout(deviceId);
+            SetStatus(relay ? "正在通过中继连接…" : "正在连接异地设备…");
+            BindInput();
+
+            engine.Message += OnMessage;
+            engine.Frame += OnFrame;
+            engine.Closed += OnEngineClosed;
+            Loaded += (s, e) => {
+                if (started || ended) return;
+                started = true;
+                Send("connect", "id", deviceId, "relay", relay);
+            };
+            Deactivated += (s, e) => ReleaseInput();
+            Closed += OnWindowClosed;
+        }
+
+        private DockPanel BuildLayout(string deviceId)
+        {
+            var root = new DockPanel();
+            var toolbar = new DockPanel { Margin = new Thickness(13, 5, 7, 5) };
+            DockPanel.SetDock(toolbar, Dock.Top);
+            root.Children.Add(toolbar);
+            DockPanel.SetDock(disconnect, Dock.Right);
+            disconnect.MinHeight = 29;
+            disconnect.Click += (s, e) => Close();
+            toolbar.Children.Add(disconnect);
+            DockPanel.SetDock(input, Dock.Right);
+            input.Margin = new Thickness(0, 0, 12, 0);
+            input.VerticalAlignment = VerticalAlignment.Center;
+            input.ToolTip = "点击远端画面后，键盘和鼠标将发送到异地设备。";
+            input.Unchecked += (s, e) => ReleaseInput();
+            toolbar.Children.Add(input);
+            toolbar.Children.Add(new TextBlock { Text = "异地设备 " + deviceId, VerticalAlignment = VerticalAlignment.Center,
+                Foreground = Ui.Brush("MutedBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
+
+            status.Margin = new Thickness(13, 6, 13, 7);
+            status.Foreground = Ui.Brush("MutedBrush");
+            AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+            DockPanel.SetDock(status, Dock.Bottom);
+            root.Children.Add(status);
+
+            var stage = new Grid { ClipToBounds = true };
+            root.Children.Add(stage);
+            canvas.Child = image;
+            AutomationProperties.SetName(canvas, "异地设备画面");
+            InputMethod.SetIsInputMethodEnabled(canvas, false);
+            RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.LowQuality);
+            stage.Children.Add(canvas);
+
+            authentication.Margin = new Thickness(20);
+            authentication.Padding = new Thickness(21);
+            authentication.MinWidth = 280;
+            authentication.MaxWidth = 382;
+            authentication.HorizontalAlignment = HorizontalAlignment.Center;
+            authentication.VerticalAlignment = VerticalAlignment.Center;
+            authentication.CornerRadius = new CornerRadius(10);
+            authentication.Background = Ui.Brush("PanelBrush");
+            authentication.BorderBrush = Ui.Brush("SoftLineBrush");
+            authentication.BorderThickness = new Thickness(1);
+            var form = new StackPanel();
+            authentication.Child = form;
+            form.Children.Add(authenticationTitle);
+            passwordPrompt.Foreground = Ui.Brush("MutedBrush");
+            passwordPrompt.Margin = new Thickness(0, 8, 0, 12);
+            form.Children.Add(passwordPrompt);
+            form.Children.Add(password);
+            var submit = Ui.Button("验证");
+            submit.Style = (Style)FindResource("Primary");
+            submit.HorizontalAlignment = HorizontalAlignment.Right;
+            submit.Margin = new Thickness(0, 12, 0, 0);
+            submit.Click += (s, e) => SubmitAuthentication();
+            password.KeyDown += (s, e) => {
+                if (e.Key != Key.Enter) return;
+                e.Handled = true;
+                SubmitAuthentication();
+            };
+            form.Children.Add(submit);
+            stage.Children.Add(authentication);
+            return root;
+        }
+
+        private void SetStatus(string text) { status.Text = text; }
+
+        private void Post(Action action)
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => {
+                if (!ended) action();
+            }));
+        }
+
+        private void OnMessage(string name, IDictionary<string, object> values)
+        {
+            string text = ReadText(values);
+            switch (name)
+            {
+                case "status":
+                    if (!string.IsNullOrWhiteSpace(text)) Post(() => SetStatus(text));
+                    break;
+                case "password-required":
+                    PostAuthentication(text, false);
+                    break;
+                case "two-factor-required":
+                    PostAuthentication(text, true);
+                    break;
+                case "permissions":
+                    bool keyboard = ReadFlag(values, "keyboard");
+                    bool mouse = ReadFlag(values, "mouse");
+                    Post(() => SetPermissions(keyboard, mouse));
+                    break;
+                case "closed":
+                    OnEngineClosed(text);
+                    break;
+            }
+        }
+
+        private static string ReadText(IDictionary<string, object> values)
+        {
+            object value;
+            string text = values != null && values.TryGetValue("text", out value) ? value as string : null;
+            return text != null && text.Length > 400 ? text.Substring(0, 399) + "…" : text;
+        }
+
+        private static bool ReadFlag(IDictionary<string, object> values, string name)
+        {
+            object value;
+            return values != null && values.TryGetValue(name, out value) && value is bool && (bool)value;
+        }
+
+        private void SetPermissions(bool keyboard, bool mouse)
+        {
+            if (keyboardAllowed && !keyboard) ReleaseKeys();
+            if (mouseAllowed && !mouse) ReleaseButtons();
+            keyboardAllowed = keyboard;
+            mouseAllowed = mouse;
+            RefreshInput();
+        }
+
+        private void RefreshInput()
+        {
+            input.IsEnabled = bitmap != null && authentication.Visibility != Visibility.Visible && (keyboardAllowed || mouseAllowed);
+        }
+
+        private void PostAuthentication(string text, bool twoFactor)
+        {
+            // A challenge supersedes any older frame still waiting for the UI dispatcher.
+            lock (frameGate) nextFrame = null;
+            Post(() => RequestAuthentication(text, twoFactor));
+        }
+
+        private void RequestAuthentication(string text, bool twoFactor)
+        {
+            ReleaseInput();
+            if (ended) return;
+            keyboardAllowed = mouseAllowed = false;
+            image.Source = null;
+            bitmap = null;
+            mouseX = mouseY = -1;
+            password.Clear();
+            twoFactorRequired = twoFactor;
+            authenticationTitle.Text = twoFactor ? "两步验证" : "验证连接口令";
+            AutomationProperties.SetName(password, twoFactor ? "两步验证码" : "被控端连接口令");
+            passwordPrompt.Text = string.IsNullOrWhiteSpace(text)
+                ? (twoFactor ? "输入身份验证器显示的验证码。" : "输入被控设备的连接口令。") : text;
+            authentication.Visibility = Visibility.Visible;
+            SetStatus(twoFactor ? "等待输入两步验证码。" : "等待验证连接口令。");
+            RefreshInput();
+            password.Focus();
+        }
+
+        private void SubmitAuthentication()
+        {
+            if (authentication.Visibility != Visibility.Visible) return;
+            bool twoFactor = twoFactorRequired;
+            string value = password.Password;
+            if (twoFactor) value = value.Trim();
+            if (value.Length == 0) return;
+            DismissAuthentication();
+            if (twoFactor)
+            {
+                SetStatus("正在核对两步验证码…");
+                Send("two-factor", "code", value);
+            }
+            else
+            {
+                SetStatus("正在验证连接口令…");
+                Send("password", "password", value);
+            }
+        }
+
+        private void DismissAuthentication()
+        {
+            bool restoreFocus = authentication.IsKeyboardFocusWithin;
+            password.Clear();
+            twoFactorRequired = false;
+            authentication.Visibility = Visibility.Collapsed;
+            if (restoreFocus && IsActive) canvas.Focus();
+        }
+
+        private void OnFrame(NativeRustDeskFrame frame)
+        {
+            if (ReferenceEquals(frame, null) || frame.Width < 1 || frame.Height < 1 || frame.Width > 8192 || frame.Height > 8192 ||
+                frame.Stride < frame.Width * 4 || (long)frame.Stride * frame.Height > MaxFrameBytes ||
+                frame.Pixels == null || frame.Pixels.Length != (long)frame.Stride * frame.Height)
+            {
+                OnEngineClosed("异地连接组件提供的画面格式无效。");
+                return;
+            }
+            lock (frameGate)
+            {
+                if (renderingStopped || Dispatcher.HasShutdownStarted) return;
+                nextFrame = frame;
+                if (frameScheduled) return;
+                frameScheduled = true;
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(PresentNextFrame));
+            }
+        }
+
+        private void PresentNextFrame()
+        {
+            NativeRustDeskFrame frame;
+            lock (frameGate)
+            {
+                frame = nextFrame;
+                nextFrame = default(NativeRustDeskFrame);
+                frameScheduled = false;
+                if (renderingStopped || frame == null) return;
+            }
+            bool first = bitmap == null;
+            try
+            {
+                if (first || bitmap.PixelWidth != frame.Width || bitmap.PixelHeight != frame.Height)
+                {
+                    ReleaseButtons();
+                    if (ended) return;
+                    bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgr32, null);
+                    image.Source = bitmap;
+                    mouseX = mouseY = -1;
+                }
+                bitmap.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Pixels, frame.Stride, 0);
+                if (first)
+                {
+                    // The native engine only publishes frames after authenticating the peer.
+                    DismissAuthentication();
+                    SetStatus("异地连接已建立。");
+                    RefreshInput();
+                }
+            }
+            catch (ArgumentException) { EndSession("无法显示异地设备的画面。"); }
+        }
+
+        private bool Send(string command, params object[] fields)
+        {
+            if (ended) return false;
+            try { engine.Send(command, fields); return true; }
+            catch (Exception error) { EndSession(Ui.Error(error)); return false; }
+        }
+
+        private bool CanUseInput
+        {
+            get { return !ended && input.IsEnabled && input.IsChecked == true && IsActive && canvas.IsKeyboardFocused; }
+        }
+
+        private void BindInput()
+        {
+            canvas.PreviewMouseDown += (s, e) => ForwardButton(e, true);
+            canvas.PreviewMouseUp += (s, e) => ForwardButton(e, false);
+            canvas.PreviewMouseMove += (s, e) => {
+                if (!CanUseInput || !mouseAllowed) return;
+                int x, y;
+                if (!MapPointer(e.GetPosition(canvas), canvas.IsMouseCaptured, out x, out y)) return;
+                if (x != mouseX || y != mouseY) SendMouse(x, y, 0, false, 0);
+            };
+            canvas.PreviewMouseWheel += (s, e) => {
+                int x, y;
+                if (!CanUseInput || !mouseAllowed || e.Delta == 0 ||
+                    !MapPointer(e.GetPosition(canvas), canvas.IsMouseCaptured, out x, out y)) return;
+                e.Handled = SendMouse(x, y, e.Delta > 0 ? 4 : 5, false, e.Delta);
+            };
+            canvas.PreviewKeyDown += (s, e) => ForwardKey(e, true);
+            canvas.PreviewKeyUp += (s, e) => ForwardKey(e, false);
+            canvas.LostKeyboardFocus += (s, e) => ReleaseInput();
+            canvas.LostMouseCapture += (s, e) => ReleaseButtons();
+            canvas.MouseLeave += (s, e) => { if (!canvas.IsMouseCaptured) ReleaseButtons(); };
+        }
+
+        private void ForwardButton(MouseButtonEventArgs e, bool down)
+        {
+            if (down && (keyboardAllowed || mouseAllowed) && authentication.Visibility != Visibility.Visible)
+                canvas.Focus();
+            if (!CanUseInput || !mouseAllowed) return;
+            int button;
+            switch (e.ChangedButton)
+            {
+                case MouseButton.Left: button = 1; break;
+                case MouseButton.Right: button = 2; break;
+                case MouseButton.Middle: button = 3; break;
+                default: return;
+            }
+            int x, y;
+            if (!MapPointer(e.GetPosition(canvas), canvas.IsMouseCaptured, out x, out y)) return;
+            if (down ? !buttons.Add(button) : !buttons.Remove(button)) return;
+            e.Handled = SendMouse(x, y, button, down, 0);
+            if (down && e.Handled && !canvas.IsMouseCaptured)
+                canvas.CaptureMouse();
+            else if (buttons.Count == 0 && canvas.IsMouseCaptured)
+                canvas.ReleaseMouseCapture();
+        }
+
+        private bool SendMouse(int x, int y, int button, bool down, int delta)
+        {
+            if (!Send("mouse", "x", x, "y", y, "button", button, "down", down, "delta", delta)) return false;
+            mouseX = x;
+            mouseY = y;
+            return true;
+        }
+
+        private bool MapPointer(Point point, bool clamp, out int x, out int y)
+        {
+            x = y = 0;
+            if (bitmap == null || canvas.ActualWidth <= 0 || canvas.ActualHeight <= 0) return false;
+            Rect fitted = ViewerCursor.ContentRect(canvas.ActualWidth, canvas.ActualHeight, bitmap.PixelWidth, bitmap.PixelHeight, false);
+            double dx = (point.X - fitted.X) / fitted.Width;
+            double dy = (point.Y - fitted.Y) / fitted.Height;
+            if (!clamp && (dx < 0 || dx >= 1 || dy < 0 || dy >= 1)) return false;
+            x = Math.Min(bitmap.PixelWidth - 1, (int)(Math.Max(0, Math.Min(1, dx)) * bitmap.PixelWidth));
+            y = Math.Min(bitmap.PixelHeight - 1, (int)(Math.Max(0, Math.Min(1, dy)) * bitmap.PixelHeight));
+            return true;
+        }
+
+        private void ForwardKey(KeyEventArgs e, bool down)
+        {
+            if (!CanUseInput || !keyboardAllowed) return;
+            Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+            int code = KeyInterop.VirtualKeyFromKey(key);
+            if (code <= 0 || code > byte.MaxValue) return;
+            if (down) keys.Add(code);
+            else if (!keys.Remove(code)) return;
+            e.Handled = Send("key", "vk", code, "down", down);
+        }
+
+        private void ReleaseInput()
+        {
+            ReleaseKeys();
+            ReleaseButtons();
+        }
+
+        private void ReleaseKeys()
+        {
+            var held = new int[keys.Count];
+            keys.CopyTo(held);
+            keys.Clear();
+            foreach (int key in held) Send("key", "vk", key, "down", false);
+        }
+
+        private void ReleaseButtons()
+        {
+            var held = new int[buttons.Count];
+            buttons.CopyTo(held);
+            buttons.Clear();
+            if (canvas.IsMouseCaptured) canvas.ReleaseMouseCapture();
+            foreach (int button in held) SendMouse(mouseX, mouseY, button, false, 0);
+        }
+
+        private void StopRendering()
+        {
+            lock (frameGate)
+            {
+                renderingStopped = true;
+                nextFrame = default(NativeRustDeskFrame);
+            }
+        }
+
+        private void OnEngineClosed(string text) { Post(() => EndSession(text)); }
+        internal void ReleaseForegroundInput() { ReleaseInput(); }
+
+        private void EndSession(string text)
+        {
+            if (ended) return;
+            ended = true;
+            StopRendering();
+            ReleaseInput();
+            password.Clear();
+            authentication.Visibility = Visibility.Collapsed;
+            image.Source = null;
+            bitmap = null;
+            input.IsEnabled = false;
+            disconnect.Content = "关闭";
+            SetStatus(string.IsNullOrWhiteSpace(text) ? "异地连接已结束。" : text);
+            DisposeEngine();
+        }
+
+        private void DisposeEngine(bool graceful=false)
+        {
+            if (engineDisposed) return;
+            engineDisposed = true;
+            engine.Message -= OnMessage;
+            engine.Frame -= OnFrame;
+            engine.Closed -= OnEngineClosed;
+            if(graceful) engine.CloseGracefully();
+            else engine.Dispose();
+        }
+
+        private void OnWindowClosed(object sender, EventArgs e)
+        {
+            bool graceful=!ended;
+            try
+            {
+                if (graceful) ReleaseInput();
+            }
+            finally
+            {
+                ended = true;
+                StopRendering();
+                password.Clear();
+                DisposeEngine(graceful);
+            }
+        }
+    }
+}

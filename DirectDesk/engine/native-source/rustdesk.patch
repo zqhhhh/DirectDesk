@@ -1,0 +1,982 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 56cbcae..651461c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2762,7 +2762,6 @@ dependencies = [
+ [[package]]
+ name = "filedescriptor"
+ version = "0.8.2"
+-source = "git+https://github.com/rustdesk-org/wezterm?branch=rustdesk/pty_based_0.8.1#80174f8009f41565f0fa8c66dab90d4f9211ae16"
+ dependencies = [
+  "libc",
+  "thiserror 1.0.61",
+@@ -6211,7 +6210,6 @@ checksum = "f84267b20a16ea918e43c6a88433c2d54fa145c92a811b5b047ccbe153674483"
+ [[package]]
+ name = "portable-pty"
+ version = "0.8.1"
+-source = "git+https://github.com/rustdesk-org/wezterm?branch=rustdesk/pty_based_0.8.1#80174f8009f41565f0fa8c66dab90d4f9211ae16"
+ dependencies = [
+  "anyhow",
+  "bitflags 1.3.2",
+diff --git a/Cargo.toml b/Cargo.toml
+index 625f45d..0b1a4d7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -20,8 +20,14 @@ path = "src/naming.rs"
+ name = "service"
+ path = "src/service.rs"
+ 
++[[bin]]
++name = "DirectDeskEngine"
++path = "src/directdesk_engine_main.rs"
++required-features = ["directdesk_native"]
++
+ [features]
+ inline = []
++directdesk_native = ["flutter", "hbb_common/directdesk-isolated-config"]
+ use_samplerate = ["samplerate", "libsamplerate-sys"]
+ use_rubato = ["rubato"]
+ use_dasp = ["dasp"]
+@@ -105,7 +111,7 @@ ctrlc = "3.2"
+ # arboard = { version = "3.4", features = ["wayland-data-control"] }
+ arboard = { git = "https://github.com/rustdesk-org/arboard", features = ["wayland-data-control"] }
+ clipboard-master = { git = "https://github.com/rustdesk-org/clipboard-master" }
+-portable-pty = { git = "https://github.com/rustdesk-org/wezterm", branch = "rustdesk/pty_based_0.8.1", package = "portable-pty" }
++portable-pty = { path = "libs/directdesk-pty/pty" }
+ 
+ system_shutdown = "4.0"
+ qrcode-generator = "4.1"
+@@ -125,6 +131,10 @@ winapi = { version = "0.3", features = [
+     "cfgmgr32",
+     "ioapiset",
+     "winspool",
++    "handleapi",
++    "processenv",
++    "processthreadsapi",
++    "winbase",
+ ] }
+ windows = { version = "0.61", features = [
+     "Wdk_Foundation",
+@@ -218,7 +228,7 @@ android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock" }
+ 
+ [workspace]
+ members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer"]
+-exclude = ["vdi/host"]
++exclude = ["vdi/host", "libs/directdesk-pty/pty", "libs/directdesk-pty/filedescriptor"]
+ 
+ # Patch libxdo-sys to use a stub implementation that doesn't require libxdo
+ # This allows building and running on systems without libxdo installed (e.g., Wayland-only)
+diff --git a/res/vcpkg/opus/portfile.cmake b/res/vcpkg/opus/portfile.cmake
+index b4288b2..bf7e6e8 100644
+--- a/res/vcpkg/opus/portfile.cmake
++++ b/res/vcpkg/opus/portfile.cmake
+@@ -27,6 +27,15 @@ else()
+     set(STACK_PROTECTOR ON)
+ endif()
+ 
++if(VCPKG_TARGET_IS_WINDOWS AND NOT VCPKG_TARGET_IS_MINGW)
++    file(TO_NATIVE_PATH "${SOURCE_PATH}" opus_native_source)
++    string(APPEND VCPKG_C_FLAGS " /d1trimfile:\"${opus_native_source}\"")
++    string(APPEND VCPKG_CXX_FLAGS " /d1trimfile:\"${opus_native_source}\"")
++    if(VCPKG_CRT_LINKAGE STREQUAL "static")
++        list(APPEND ADDITIONAL_OPUS_OPTIONS "-DOPUS_STATIC_RUNTIME=ON")
++    endif()
++endif()
++
+ if((VCPKG_TARGET_IS_LINUX AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm") OR
+    (VCPKG_TARGET_IS_ANDROID AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm" AND VCPKG_CMAKE_CONFIGURE_OPTIONS MATCHES "ANDROID_ARM_NEON"))
+     message(STATUS "Disabling ARM NEON and intrinsics on ${TARGET_TRIPLET}")
+diff --git a/src/client.rs b/src/client.rs
+index ea71ca4..5069aa4 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2837,6 +2837,8 @@ pub struct LoginConfigHandler {
+     hash: Hash,
+     password: Vec<u8>, // remember password for reconnect
+     pub remember: bool,
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    directdesk_explicit_auth: bool,
+     login_method: login_method::LoginMethod,
+     config: PeerConfig,
+     pub port_forward: (String, i32),
+@@ -2896,6 +2898,23 @@ impl Deref for LoginConfigHandler {
+ }
+ 
+ impl LoginConfigHandler {
++    pub(crate) fn allows_saved_authentication(&self) -> bool {
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        if self.directdesk_explicit_auth {
++            return false;
++        }
++        true
++    }
++
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    pub(crate) fn require_directdesk_explicit_auth(&mut self) {
++        self.directdesk_explicit_auth = true;
++        self.config.password.clear();
++        self.password.clear();
++        self.shared_password = None;
++        self.remember = false;
++    }
++
+     pub(crate) fn set_hash(&mut self, hash: Hash) {
+         self.hash = hash;
+     }
+@@ -3841,7 +3860,9 @@ impl LoginConfigHandler {
+         let my_platform = hbb_common::whoami::platform().to_string();
+         #[cfg(target_os = "android")]
+         let my_platform = "Android".into();
+-        let hwid = if self.get_option("trust-this-device") == "Y" {
++        let hwid = if self.allows_saved_authentication()
++            && self.get_option("trust-this-device") == "Y"
++        {
+             crate::get_hwid()
+         } else {
+             Bytes::new()
+@@ -4696,8 +4717,9 @@ pub async fn handle_hash(
+     }
+     // last password
+     let mut password = lc.read().unwrap().password.clone();
++    let saved_authentication = lc.read().unwrap().allows_saved_authentication();
+     // preset password
+-    if password.is_empty() {
++    if saved_authentication && password.is_empty() {
+         if !password_preset.is_empty() {
+             let mut hasher = Sha256::new();
+             hasher.update(password_preset);
+@@ -4709,7 +4731,12 @@ pub async fn handle_hash(
+     }
+     // shared password
+     // Currently it's used only when click shared ab peer card
+-    let shared_password = lc.write().unwrap().shared_password.take();
++    let shared_password = lc
++        .write()
++        .unwrap()
++        .shared_password
++        .take()
++        .filter(|_| saved_authentication);
+     if let Some(shared_password) = shared_password {
+         if !shared_password.is_empty() {
+             let mut hasher = Sha256::new();
+@@ -4721,18 +4748,18 @@ pub async fn handle_hash(
+         }
+     }
+     // peer config password
+-    if password.is_empty() {
++    if saved_authentication && password.is_empty() {
+         password = lc.read().unwrap().config.password.clone();
+         if !password.is_empty() {
+             lc.write().unwrap().password_source = Default::default();
+         }
+     }
+     // personal ab password
+-    if password.is_empty() {
++    if saved_authentication && password.is_empty() {
+         try_get_password_from_personal_ab(lc.clone(), &mut password);
+     }
+ 
+-    if password.is_empty() {
++    if saved_authentication && password.is_empty() {
+         let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
+         if !p.is_empty() {
+             let mut hasher = Sha256::new();
+@@ -4872,7 +4899,7 @@ pub async fn handle_login_from_ui(
+ ) -> ResultType<()> {
+     let mut hash_password = if password.is_empty() {
+         let mut password2 = lc.read().unwrap().password.clone();
+-        if password2.is_empty() {
++        if password2.is_empty() && lc.read().unwrap().allows_saved_authentication() {
+             password2 = lc.read().unwrap().config.password.clone();
+             if !password2.is_empty() {
+                 lc.write().unwrap().password_source = Default::default();
+@@ -4885,7 +4912,8 @@ pub async fn handle_login_from_ui(
+         hasher.update(password);
+         hasher.update(&lc.read().unwrap().hash.salt);
+         let res = hasher.finalize();
+-        lc.write().unwrap().remember = remember;
++        let mut config = lc.write().unwrap();
++        config.remember = remember && config.allows_saved_authentication();
+         res[..].into()
+     };
+     lc.write().unwrap().password = hash_password.clone();
+diff --git a/src/flutter.rs b/src/flutter.rs
+index 31e6582..19e6d58 100644
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -257,6 +257,8 @@ pub struct FlutterHandler {
+     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
+     peer_info: Arc<RwLock<PeerInfo>>,
+     use_texture_render: Arc<AtomicBool>,
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    directdesk_observer: Arc<RwLock<Option<crate::directdesk_controller::Observer>>>,
+ }
+ 
+ impl Default for FlutterHandler {
+@@ -268,6 +270,8 @@ impl Default for FlutterHandler {
+             use_texture_render: Arc::new(
+                 AtomicBool::new(crate::ui_interface::use_texture_render()),
+             ),
++            #[cfg(all(windows, feature = "directdesk_native"))]
++            directdesk_observer: Default::default(),
+         }
+     }
+ }
+@@ -567,6 +571,12 @@ impl SessionHandler {
+ }
+ 
+ impl FlutterHandler {
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    pub(crate) fn attach_directdesk_observer(&self, observer: crate::directdesk_controller::Observer) {
++        self.use_texture_render.store(false, Ordering::Relaxed);
++        *self.directdesk_observer.write().unwrap() = Some(observer);
++    }
++
+     /// Push an event to all the event queues.
+     /// An event is stored as json in the event queues.
+     ///
+@@ -599,6 +609,11 @@ impl FlutterHandler {
+     {
+         let mut h: HashMap<&str, serde_json::Value> =
+             event.iter().map(|(k, v)| (*k, json!(*v))).collect();
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        if let Some(observer) = self.directdesk_observer.read().unwrap().as_ref() {
++            observer.observe_event(name, &h);
++            return;
++        }
+         debug_assert!(h.get("name").is_none());
+         h.insert("name", json!(name));
+         let out = serde_json::ser::to_string(&h).unwrap_or("".to_owned());
+@@ -615,7 +630,7 @@ impl FlutterHandler {
+             }
+             if push {
+                 if let Some(stream) = &session.event_stream {
+-                    stream.add(EventToUI::Event(out.clone()));
++                    send_dart_event(stream, EventToUI::Event(out.clone()));
+                 }
+             }
+         }
+@@ -676,7 +691,7 @@ impl InvokeUiSession for FlutterHandler {
+         let colors = cd.colors.to_vec();
+         for session in self.session_handlers.read().unwrap().values() {
+             if let Some(stream) = &session.event_stream {
+-                stream.add(EventToUI::Cursor {
++                send_dart_event(stream, EventToUI::Cursor {
+                     id: cd.id.to_string(),
+                     hotx: cd.hotx,
+                     hoty: cd.hoty,
+@@ -869,6 +884,11 @@ impl InvokeUiSession for FlutterHandler {
+     #[inline]
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        if let Some(observer) = self.directdesk_observer.read().unwrap().as_ref() {
++            observer.observe_frame(display, rgba);
++            return;
++        }
+         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
+         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
+         if !use_texture_render {
+@@ -891,7 +911,7 @@ impl InvokeUiSession for FlutterHandler {
+         for (_, session) in self.session_handlers.read().unwrap().iter() {
+             if session.renderer.on_texture(display, texture) {
+                 if let Some(stream) = &session.event_stream {
+-                    stream.add(EventToUI::Texture(display, true));
++                    send_dart_event(stream, EventToUI::Texture(display, true));
+                 }
+             }
+         }
+@@ -1241,7 +1261,7 @@ impl FlutterHandler {
+                 }
+             }
+             if let Some(stream) = &h.event_stream {
+-                stream.add(EventToUI::Rgba(display));
++                send_dart_event(stream, EventToUI::Rgba(display));
+                 is_sent = true;
+             }
+         }
+@@ -1271,7 +1291,7 @@ impl FlutterHandler {
+             if use_texture_render || session.displays.len() > 1 {
+                 if session.renderer.on_rgba(display, rgba) {
+                     if let Some(stream) = &session.event_stream {
+-                        stream.add(EventToUI::Texture(display, false));
++                        send_dart_event(stream, EventToUI::Texture(display, false));
+                     }
+                 }
+             }
+@@ -1442,10 +1462,18 @@ pub fn session_start_(
+ #[inline]
+ fn try_send_close_event(event_stream: &Option<StreamSink<EventToUI>>) {
+     if let Some(stream) = &event_stream {
+-        stream.add(EventToUI::Event("close".to_owned()));
++        send_dart_event(stream, EventToUI::Event("close".to_owned()));
+     }
+ }
+ 
++#[inline]
++fn send_dart_event(stream: &StreamSink<EventToUI>, event: EventToUI) {
++    #[cfg(not(feature = "directdesk_native"))]
++    stream.add(event);
++    #[cfg(feature = "directdesk_native")]
++    let _ = (stream, event); // The native observer owns delivery in the DirectDesk build.
++}
++
+ #[cfg(not(target_os = "ios"))]
+ pub fn update_text_clipboard_required() {
+     let is_required = sessions::get_sessions()
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1..e55db9f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -35,7 +35,10 @@ pub(crate) mod update_hash;
+ mod manual_update;
+ mod version;
+ pub use version::*;
+-#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
++#[cfg(all(
++    any(target_os = "android", target_os = "ios", feature = "flutter"),
++    not(feature = "directdesk_native")
++))]
+ mod bridge_generated;
+ #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+ pub mod flutter;
+@@ -78,3 +81,10 @@ pub mod privacy_mode;
+ pub mod virtual_display_manager;
+ 
+ mod kcp_stream;
++
++#[cfg(all(windows, feature = "directdesk_native"))]
++mod directdesk_controller;
++#[cfg(all(windows, feature = "directdesk_native"))]
++mod directdesk_receiver;
++#[cfg(all(windows, feature = "directdesk_native"))]
++pub mod directdesk_engine;
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index a09783d..fb3bee3 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1995,6 +1995,10 @@ pub fn add_recent_document(path: &str) {
+ }
+ 
+ pub fn is_installed() -> bool {
++    #[cfg(feature = "directdesk_native")]
++    if crate::directdesk_receiver::is_receiver() {
++        return false;
++    }
+     let (_, _, _, exe) = get_install_info();
+     std::fs::metadata(exe).is_ok()
+ }
+diff --git a/src/server.rs b/src/server.rs
+index a88e33a..3a77010 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -785,6 +785,17 @@ pub async fn start_server(is_server: bool, no_server: bool) {
+     }
+ }
+ 
++// DirectDesk's dedicated helper has its own parent channel and connection manager.
++#[cfg(all(windows, feature = "directdesk_native"))]
++#[tokio::main]
++pub(crate) async fn start_directdesk_receiver() {
++    crate::common::set_server_running(true);
++    base::platform::windows::start_cpu_performance_monitor();
++    input_service::fix_key_down_timeout_loop();
++    allow_err!(crate::trusted_devices::initialize());
++    crate::RendezvousMediator::start_all().await;
++}
++
+ #[cfg(windows)]
+ async fn start_gui_ipc() -> ResultType<()> {
+     let incoming = crate::ipc::new_listener("").await?;
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 4b2eec8..51bede6 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -331,6 +331,14 @@ enum ConnAuditTwoFactor {
+     TrustedDevice = 2,
+ }
+ 
++#[cfg(all(windows, feature = "directdesk_native"))]
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum DirectDeskAdmission {
++    Credentials,
++    PendingLocalApproval,
++    Approved,
++}
++
+ impl ConnAuditTwoFactor {
+     fn as_i64(self) -> i64 {
+         self as i64
+@@ -376,6 +384,8 @@ pub struct Connection {
+     unauthorized_id: Option<UnauthorizedID>,
+     require_2fa: Option<totp_rs::TOTP>,
+     awaiting_2fa: bool,
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    directdesk_admission: DirectDeskAdmission,
+     trusted_device: Option<crate::trusted_devices::host::Attempt>,
+     keyboard: bool,
+     clipboard: bool,
+@@ -572,6 +582,8 @@ impl Connection {
+             },
+             require_2fa: crate::auth_2fa::get_2fa(None),
+             awaiting_2fa: false,
++            #[cfg(all(windows, feature = "directdesk_native"))]
++            directdesk_admission: DirectDeskAdmission::Credentials,
+             trusted_device: None,
+             // Defer display enumeration until login succeeds. Monitor login replaces this
+             // with the primary index returned with the refreshed display snapshot.
+@@ -753,12 +765,36 @@ impl Connection {
+                 Some(data) = rx_from_cm.recv() => {
+                     match data {
+                         ipc::Data::Authorize => {
+-                            conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
+-                            conn.trusted_device = None;
+-                            conn.require_2fa.take();
++                            #[cfg(all(windows, feature = "directdesk_native"))]
++                            let native = crate::directdesk_receiver::is_receiver();
++                            #[cfg(not(all(windows, feature = "directdesk_native")))]
++                            let native = false;
++                            #[cfg(all(windows, feature = "directdesk_native"))]
++                            if native {
++                                if conn.directdesk_admission != DirectDeskAdmission::PendingLocalApproval
++                                    || crate::directdesk_receiver::window_open() != Some(true)
++                                {
++                                    conn.send_close_reason_no_retry(crate::directdesk_receiver::APPROVAL_UNAVAILABLE).await;
++                                    conn.on_close("DirectDesk local approval unavailable", true).await;
++                                    break;
++                                }
++                                conn.directdesk_admission = DirectDeskAdmission::Approved;
++                                if conn.conn_audit_primary_auth == ConnAuditPrimaryAuth::None {
++                                    conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
++                                }
++                            }
++                            if !native {
++                                conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
++                                conn.trusted_device = None;
++                                conn.require_2fa.take();
++                            }
+                             if !conn.send_logon_response_and_keep_alive().await {
+                                 break;
+                             }
++                            #[cfg(all(windows, feature = "directdesk_native"))]
++                            if conn.authorized {
++                                crate::directdesk_receiver::report_authorized(conn.inner.id());
++                            }
+                             if conn.port_forward_socket.is_some() {
+                                 break;
+                             }
+@@ -766,7 +802,15 @@ impl Connection {
+                         ipc::Data::Close => {
+                             conn.chat_unanswered = false; // seen
+                             conn.file_transferred = false; //seen
+-                            conn.send_close_reason_no_retry("").await;
++                            #[cfg(all(windows, feature = "directdesk_native"))]
++                            let reason = if crate::directdesk_receiver::is_receiver() && !conn.authorized {
++                                crate::directdesk_receiver::APPROVAL_DENIED
++                            } else {
++                                ""
++                            };
++                            #[cfg(not(all(windows, feature = "directdesk_native")))]
++                            let reason = "";
++                            conn.send_close_reason_no_retry(reason).await;
+                             conn.on_close("connection manager", true).await;
+                             break;
+                         }
+@@ -785,6 +829,10 @@ impl Connection {
+                         ipc::Data::CmErr(e) => {
+                             if e != "expected" {
+                                 // cm closed before connection
++                                #[cfg(all(windows, feature = "directdesk_native"))]
++                                if crate::directdesk_receiver::is_receiver() && !conn.authorized {
++                                    conn.send_close_reason_no_retry(crate::directdesk_receiver::APPROVAL_UNAVAILABLE).await;
++                                }
+                                 conn.on_close(&format!("connection manager error: {}", e), false).await;
+                                 break;
+                             }
+@@ -1505,12 +1553,24 @@ impl Connection {
+ 
+     async fn on_open(&mut self, addr: SocketAddr) -> bool {
+         log::debug!("#{} Connection opened from {}.", self.inner.id, addr);
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        if crate::directdesk_receiver::is_stopping() {
++            return false;
++        }
+         if !self.check_whitelist(&addr).await {
+             return false;
+         }
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-        if crate::is_server() && Config::get_option("allow-only-conn-window-open") == "Y" {
+-            if !crate::check_process("", !crate::platform::is_root()) {
++        {
++            #[cfg(all(windows, feature = "directdesk_native"))]
++            let directdesk_window = crate::directdesk_receiver::window_open();
++            #[cfg(not(all(windows, feature = "directdesk_native")))]
++            let directdesk_window: Option<bool> = None;
++            if (crate::is_server() || directdesk_window.is_some())
++                && Config::get_option("allow-only-conn-window-open") == "Y"
++                && !directdesk_window
++                    .unwrap_or_else(|| crate::check_process("", !crate::platform::is_root()))
++            {
+                 self.send_login_error("The main window is not open").await;
+                 return false;
+             }
+@@ -1853,7 +1913,14 @@ impl Connection {
+         if self.authorized {
+             return true;
+         }
+-        if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        let native = crate::directdesk_receiver::is_receiver();
++        #[cfg(not(all(windows, feature = "directdesk_native")))]
++        let native = false;
++        if self.require_2fa.is_some()
++            && (native || !self.is_recent_session(true))
++            && !self.from_switch
++        {
+             self.require_2fa.as_ref().map(|totp| {
+                 let bot = crate::auth_2fa::TelegramBot::get();
+                 let bot = match bot {
+@@ -1891,6 +1958,10 @@ impl Connection {
+         if !self.check_trusted_device().await {
+             return false;
+         }
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        if native && self.directdesk_admission != DirectDeskAdmission::Approved {
++            return self.request_directdesk_approval().await;
++        }
+         if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await {
+             return keep_alive;
+         }
+@@ -2373,27 +2444,56 @@ impl Connection {
+     }
+ 
+     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+-        self.send_to_cm(ipc::Data::Login {
+-            id: self.inner.id(),
+-            is_file_transfer: self.file_transfer.is_some(),
+-            is_view_camera: self.view_camera,
+-            is_terminal: self.terminal,
+-            port_forward: self.port_forward_address.clone(),
+-            peer_id,
+-            name,
+-            avatar: self.lr.avatar.clone(),
+-            authorized,
+-            keyboard: self.keyboard,
+-            clipboard: self.clipboard,
+-            audio: self.audio,
+-            file: self.file,
+-            file_transfer_enabled: self.file,
+-            restart: self.restart,
+-            recording: self.recording,
+-            block_input: self.block_input,
+-            privacy_mode: self.privacy_mode,
+-            from_switch: self.from_switch,
+-        });
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        if crate::directdesk_receiver::is_receiver() && !authorized {
++            return;
++        }
++        self.publish_cm_login(peer_id, name, authorized);
++    }
++
++    fn publish_cm_login(&mut self, peer_id: String, name: String, authorized: bool) -> bool {
++        self.tx_to_cm
++            .send(ipc::Data::Login {
++                id: self.inner.id(),
++                is_file_transfer: self.file_transfer.is_some(),
++                is_view_camera: self.view_camera,
++                is_terminal: self.terminal,
++                port_forward: self.port_forward_address.clone(),
++                peer_id,
++                name,
++                avatar: self.lr.avatar.clone(),
++                authorized,
++                keyboard: self.keyboard,
++                clipboard: self.clipboard,
++                audio: self.audio,
++                file: self.file,
++                file_transfer_enabled: self.file,
++                restart: self.restart,
++                recording: self.recording,
++                block_input: self.block_input,
++                privacy_mode: self.privacy_mode,
++                from_switch: self.from_switch,
++            })
++            .is_ok()
++    }
++
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    async fn request_directdesk_approval(&mut self) -> bool {
++        if self.directdesk_admission == DirectDeskAdmission::PendingLocalApproval {
++            return true;
++        }
++        if crate::directdesk_receiver::is_stopping()
++            || !self.publish_cm_login(self.lr.my_id.clone(), self.lr.my_name.clone(), false)
++        {
++            self.send_login_error(crate::directdesk_receiver::APPROVAL_UNAVAILABLE)
++                .await;
++            return false;
++        }
++        self.directdesk_admission = DirectDeskAdmission::PendingLocalApproval;
++        // Upstream clients use this login response to wait for local acceptance.
++        self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
++            .await;
++        true
+     }
+ 
+     #[inline]
+@@ -2715,6 +2815,10 @@ impl Connection {
+         control_permissions: &Option<ControlPermissions>,
+     ) -> bool {
+         use hbb_common::rendezvous_proto::control_permissions::Permission;
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        if crate::directdesk_receiver::is_receiver() && enable_prefix_option != keys::OPTION_ENABLE_KEYBOARD {
++            return false;
++        }
+         if let Some(control_permissions) = control_permissions {
+             let permission = match enable_prefix_option {
+                 keys::OPTION_ENABLE_KEYBOARD => Some(Permission::keyboard),
+@@ -2868,16 +2972,26 @@ impl Connection {
+                     log::warn!("ipc to connection manager exit: {}", err);
+                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
+                     #[cfg(windows)]
+-                    if !crate::platform::is_prelogin()
+-                        && !err.to_string().contains(crate::platform::EXPLORER_EXE)
+-                        && !crate::hbbs_http::sync::is_pro()
+                     {
+-                        allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
++                        #[cfg(feature = "directdesk_native")]
++                        let native = crate::directdesk_receiver::is_receiver();
++                        #[cfg(not(feature = "directdesk_native"))]
++                        let native = false;
++                        if native || (!crate::platform::is_prelogin()
++                            && !err.to_string().contains(crate::platform::EXPLORER_EXE)
++                            && !crate::hbbs_http::sync::is_pro())
++                        {
++                            allow_err!(tx_from_cm_clone.send(Data::CmErr(err.to_string())));
++                        }
+                     }
+                 }
+             });
+             #[cfg(all(windows, feature = "flutter"))]
+             std::thread::spawn(move || {
++                #[cfg(feature = "directdesk_native")]
++                if crate::directdesk_receiver::is_receiver() {
++                    return;
++                }
+                 if crate::is_server() && !crate::check_process("--tray", false) {
+                     crate::platform::run_as_user(vec!["--tray"]).ok();
+                 }
+@@ -2886,6 +3000,10 @@ impl Connection {
+     }
+ 
+     async fn on_message(&mut self, msg: Message) -> bool {
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        let native = crate::directdesk_receiver::is_receiver();
++        #[cfg(not(all(windows, feature = "directdesk_native")))]
++        let native = false;
+         if let Some(message::Union::Misc(misc)) = &msg.union {
+             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
+             if let Some(misc::Union::CloseReason(s)) = &misc.union {
+@@ -2905,6 +3023,17 @@ impl Connection {
+         }
+         // After handling CloseReason messages, proceed to process other message types
+         if let Some(message::Union::LoginRequest(lr)) = msg.union {
++            #[cfg(all(windows, feature = "directdesk_native"))]
++            if native {
++                if lr.union.is_some() {
++                    self.send_login_error("DirectDesk accepts remote desktop connections only")
++                        .await;
++                    return false;
++                }
++                if self.directdesk_admission == DirectDeskAdmission::PendingLocalApproval {
++                    return true;
++                }
++            }
+             if !self.check_login_scope(&lr).await {
+                 return false;
+             }
+@@ -3040,9 +3169,20 @@ impl Connection {
+                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
+                     && is_logon();
+ 
++            #[cfg(all(windows, feature = "directdesk_native"))]
++            if native && password::approve_mode() == ApproveMode::Password
++                && !password::has_valid_password() && !allow_logon_screen_password
++            {
++                self.send_login_error("被控端未配置可用的连接口令。").await;
++                return false;
++            }
+             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
+             {
++                #[cfg(all(windows, feature = "directdesk_native"))]
++                if native {
++                    return self.send_logon_response_and_keep_alive().await;
++                }
+                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                     if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
+@@ -3058,12 +3198,17 @@ impl Connection {
+                         .await;
+                 }
+                 return true;
+-            } else if self.is_recent_session(false) {
++            } else if !native && self.is_recent_session(false) {
+                 if !self.send_logon_response_and_keep_alive().await {
+                     return false;
+                 }
+                 self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+             } else if lr.password.is_empty() {
++                #[cfg(all(windows, feature = "directdesk_native"))]
++                if native {
++                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY).await;
++                    return true;
++                }
+                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                     if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
+@@ -3146,6 +3291,11 @@ impl Connection {
+                 }
+             }
+         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
++            #[cfg(all(windows, feature = "directdesk_native"))]
++            if native {
++                self.send_login_error("DirectDesk does not switch connection sides").await;
++                return false;
++            }
+             #[cfg(feature = "flutter")]
+             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+             if let Some(lr) = _s.lr.clone().take() {
+@@ -3995,6 +4145,10 @@ impl Connection {
+                     #[cfg(feature = "flutter")]
+                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                     Some(misc::Union::SwitchSidesRequest(s)) => {
++                        #[cfg(all(windows, feature = "directdesk_native"))]
++                        if crate::directdesk_receiver::is_receiver() {
++                            return true;
++                        }
+                         if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
+                             if crate::server::insert_pending_switch_sides_uuid(
+                                 self.lr.my_id.clone(),
+@@ -6405,7 +6559,7 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
+ // IPC bootstrap summary:
+ // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
+ async fn start_ipc(
+-    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
++    rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
+     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+ ) -> ResultType<()> {
+     use hbb_common::anyhow::anyhow;
+@@ -6416,6 +6570,11 @@ async fn start_ipc(
+         }
+         sleep(1.).await;
+     }
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    if crate::directdesk_receiver::is_receiver() {
++        let stream = crate::directdesk_receiver::connect_cm()?;
++        return forward_cm_ipc(stream, rx_to_cm, tx_from_cm).await;
++    }
+     let mut stream = None;
+     if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+         stream = Some(s);
+@@ -6468,7 +6627,19 @@ async fn start_ipc(
+         bail!("Failed to connect to connection manager");
+     }
+ 
+-    let mut stream = stream.ok_or(anyhow!("none stream"))?;
++    let stream = stream.ok_or(anyhow!("none stream"))?;
++    forward_cm_ipc(stream, rx_to_cm, tx_from_cm).await
++}
++
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
++async fn forward_cm_ipc<T>(
++    mut stream: ipc::ConnectionTmpl<T>,
++    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
++    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
++) -> ResultType<()>
++where
++    T: hbb_common::tokio::io::AsyncRead + hbb_common::tokio::io::AsyncWrite + Unpin + Send,
++{
+     loop {
+         tokio::select! {
+             res = stream.next() => {
+diff --git a/src/server/input_service.rs b/src/server/input_service.rs
+index 5a392bb..704c9bb 100644
+--- a/src/server/input_service.rs
++++ b/src/server/input_service.rs
+@@ -2555,6 +2555,10 @@ async fn lock_screen_2() {
+ #[cfg(windows)]
+ #[tokio::main(flavor = "current_thread")]
+ async fn send_sas() -> ResultType<()> {
++    #[cfg(feature = "directdesk_native")]
++    if crate::directdesk_receiver::is_receiver() {
++        hbb_common::bail!("Secure attention requires an installed Windows service");
++    }
+     if crate::platform::is_physical_console_session().unwrap_or(true) {
+         let mut stream = crate::ipc::connect(1000, crate::POSTFIX_SERVICE).await?;
+         timeout(1000, stream.send(&crate::ipc::Data::SAS)).await??;
+diff --git a/src/server/portable_service.rs b/src/server/portable_service.rs
+index 5940c6a..1c87aa0 100644
+--- a/src/server/portable_service.rs
++++ b/src/server/portable_service.rs
+@@ -995,6 +995,10 @@ pub mod client {
+     // 2) Start helper process (direct or logon) with shmem argument.
+     // 3) Keep STARTING=true until IPC ping/pong marks RUNNING, or timeout watchdog resets it.
+     pub(crate) fn start_portable_service(para: StartPara) -> ResultType<()> {
++        #[cfg(feature = "directdesk_native")]
++        if crate::directdesk_receiver::is_receiver() {
++            hbb_common::bail!("The DirectDesk receiver is limited to the current user session");
++        }
+         log::info!("start portable service");
+         let launch_token = {
+             // Keep lock guards in explicit short scopes to make it obvious
+diff --git a/src/trusted_devices/client.rs b/src/trusted_devices/client.rs
+index 96a3ae9..aed2f82 100644
+--- a/src/trusted_devices/client.rs
++++ b/src/trusted_devices/client.rs
+@@ -52,6 +52,9 @@ impl Session {
+         secured: bool,
+         key: Option<&[u8]>,
+     ) -> ResultType<Self> {
++        if !login.allows_saved_authentication() {
++            return Ok(Self::default());
++        }
+         if crate::common::is_direct_ip_access(login.get_id()) {
+             return Ok(Self {
+                 credentials: Some(Credentials::direct_ip(login.get_id())),
+diff --git a/src/ui_cm_interface.rs b/src/ui_cm_interface.rs
+index 64e1370..328d12d 100644
+--- a/src/ui_cm_interface.rs
++++ b/src/ui_cm_interface.rs
+@@ -1,5 +1,5 @@
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-use crate::ipc::Connection;
++use hbb_common::tokio::io::{AsyncRead, AsyncWrite};
+ #[cfg(not(any(target_os = "ios")))]
+ use crate::ipc::{self, Data};
+ #[cfg(target_os = "windows")]
+@@ -155,8 +155,8 @@ pub struct Client {
+ }
+ 
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-struct IpcTaskRunner<T: InvokeUiCM> {
+-    stream: Connection,
++struct IpcTaskRunner<T: InvokeUiCM, S> {
++    stream: ipc::ConnectionTmpl<S>,
+     cm: ConnectionManager<T>,
+     tx: mpsc::UnboundedSender<Data>,
+     rx: mpsc::UnboundedReceiver<Data>,
+@@ -379,6 +379,43 @@ pub fn close(id: i32) {
+     };
+ }
+ 
++#[cfg(all(windows, feature = "directdesk_native"))]
++pub(crate) enum ReceiverMemberAction {
++    Approve,
++    Deny,
++    Disconnect,
++    Unavailable,
++}
++
++#[cfg(all(windows, feature = "directdesk_native"))]
++pub(crate) fn receiver_member_action(id: i32, action: ReceiverMemberAction) -> ResultType<()> {
++    let mut clients = CLIENTS.write().unwrap();
++    let Some(client) = clients.get_mut(&id) else {
++        bail!("Remote connection is no longer present");
++    };
++    if client.disconnected {
++        bail!("The remote connection has closed");
++    }
++    match action {
++        ReceiverMemberAction::Approve if !client.authorized => {
++            client.tx.send(Data::Authorize)?;
++            client.authorized = true;
++        }
++        ReceiverMemberAction::Deny if !client.authorized => client.tx.send(Data::Close)?,
++        ReceiverMemberAction::Disconnect if client.authorized => client.tx.send(Data::Close)?,
++        ReceiverMemberAction::Unavailable if !client.authorized => client
++            .tx
++            .send(Data::CmErr("DirectDesk local approval unavailable".into()))?,
++        _ => bail!("The connection state has changed"),
++    }
++    Ok(())
++}
++
++#[cfg(all(windows, feature = "directdesk_native"))]
++pub(crate) fn receiver_member(id: i32) -> Option<Client> {
++    CLIENTS.read().unwrap().get(&id).cloned()
++}
++
+ /// Like `close`, but says the CM's WINDOW closed rather than a person disconnecting this peer.
+ /// See `ipc::Data::CmWindowClosed`.
+ #[cfg(target_os = "linux")]
+@@ -483,7 +520,7 @@ pub fn switch_back(id: i32) {
+ }
+ 
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-impl<T: InvokeUiCM> IpcTaskRunner<T> {
++impl<T: InvokeUiCM, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> IpcTaskRunner<T, S> {
+     async fn run(&mut self) {
+         use hbb_common::config::LocalConfig;
+         use hbb_common::tokio::time::{self, Duration, Instant};
+@@ -812,7 +849,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
+         }
+     }
+ 
+-    async fn ipc_task(stream: Connection, cm: ConnectionManager<T>) {
++    async fn ipc_task(stream: ipc::ConnectionTmpl<S>, cm: ConnectionManager<T>) {
+         log::debug!("ipc task begin");
+         let (tx, rx) = mpsc::unbounded_channel::<Data>();
+         let mut task_runner = Self {
+@@ -846,22 +883,15 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
+ #[tokio::main(flavor = "current_thread")]
+ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
+     #[cfg(target_os = "windows")]
+-    {
+-        let enabled = crate::Connection::is_permission_enabled_locally(OPTION_ENABLE_FILE_TRANSFER);
+-        let mut lock = crate::ui_interface::IS_FILE_TRANSFER_ENABLED
+-            .lock()
+-            .unwrap();
+-        ContextSend::enable(enabled);
+-        *lock = Some(enabled);
+-    }
++    initialize_cm_clipboard();
+     match ipc::new_listener("_cm").await {
+         Ok(mut incoming) => {
+             while let Some(result) = incoming.next().await {
+                 match result {
+                     Ok(stream) => {
+                         log::debug!("Got new connection");
+-                        tokio::spawn(IpcTaskRunner::<T>::ipc_task(
+-                            Connection::new(stream),
++                        tokio::spawn(IpcTaskRunner::<T, _>::ipc_task(
++                            ipc::ConnectionTmpl::new(stream),
+                             cm.clone(),
+                         ));
+                     }
+@@ -878,6 +908,24 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
+     quit_cm();
+ }
+ 
++#[cfg(windows)]
++pub(crate) fn initialize_cm_clipboard() {
++    let enabled = crate::Connection::is_permission_enabled_locally(OPTION_ENABLE_FILE_TRANSFER);
++    let mut lock = crate::ui_interface::IS_FILE_TRANSFER_ENABLED
++        .lock()
++        .unwrap();
++    ContextSend::enable(enabled);
++    *lock = Some(enabled);
++}
++
++#[cfg(all(windows, feature = "directdesk_native"))]
++pub(crate) async fn serve_directdesk_cm<T: InvokeUiCM>(
++    stream: tokio::io::DuplexStream,
++    cm: ConnectionManager<T>,
++) {
++    IpcTaskRunner::<T, _>::ipc_task(ipc::ConnectionTmpl::new(stream), cm).await;
++}
++
+ #[cfg(target_os = "android")]
+ #[tokio::main(flavor = "current_thread")]
+ pub async fn start_listen<T: InvokeUiCM>(
