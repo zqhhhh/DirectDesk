@@ -95,7 +95,7 @@ index b4288b2..bf7e6e8 100644
     (VCPKG_TARGET_IS_ANDROID AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm" AND VCPKG_CMAKE_CONFIGURE_OPTIONS MATCHES "ANDROID_ARM_NEON"))
      message(STATUS "Disabling ARM NEON and intrinsics on ${TARGET_TRIPLET}")
 diff --git a/src/client.rs b/src/client.rs
-index ea71ca4..7c09325 100644
+index ea71ca4..9c85c44 100644
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -843,6 +843,12 @@ impl Client {
@@ -203,7 +203,19 @@ index ea71ca4..7c09325 100644
              crate::get_hwid()
          } else {
              Bytes::new()
-@@ -4696,8 +4739,9 @@ pub async fn handle_hash(
+@@ -4044,6 +4087,11 @@ pub fn start_video_thread<F, T>(
+                         let format = CodecFormat::from(&vf);
+                         if video_handler.is_none() {
+                             let mut handler = VideoHandler::new(format, display);
++                            #[cfg(all(windows, feature = "directdesk_native"))]
++                            if session.lc.read().unwrap().directdesk_explicit_auth {
++                                // libyuv ARGB is BGRA in memory, the layout DirectDesk presents.
++                                handler.rgb.fmt = ImageFormat::ARGB;
++                            }
+                             let record_state = session.lc.read().unwrap().record_state;
+                             let record_permission = session.lc.read().unwrap().record_permission;
+                             let id = session.lc.read().unwrap().id.clone();
+@@ -4696,8 +4744,9 @@ pub async fn handle_hash(
      }
      // last password
      let mut password = lc.read().unwrap().password.clone();
@@ -214,7 +226,7 @@ index ea71ca4..7c09325 100644
          if !password_preset.is_empty() {
              let mut hasher = Sha256::new();
              hasher.update(password_preset);
-@@ -4709,7 +4753,12 @@ pub async fn handle_hash(
+@@ -4709,7 +4758,12 @@ pub async fn handle_hash(
      }
      // shared password
      // Currently it's used only when click shared ab peer card
@@ -228,7 +240,7 @@ index ea71ca4..7c09325 100644
      if let Some(shared_password) = shared_password {
          if !shared_password.is_empty() {
              let mut hasher = Sha256::new();
-@@ -4721,18 +4770,18 @@ pub async fn handle_hash(
+@@ -4721,18 +4775,18 @@ pub async fn handle_hash(
          }
      }
      // peer config password
@@ -250,7 +262,7 @@ index ea71ca4..7c09325 100644
          let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
          if !p.is_empty() {
              let mut hasher = Sha256::new();
-@@ -4872,7 +4921,7 @@ pub async fn handle_login_from_ui(
+@@ -4872,7 +4926,7 @@ pub async fn handle_login_from_ui(
  ) -> ResultType<()> {
      let mut hash_password = if password.is_empty() {
          let mut password2 = lc.read().unwrap().password.clone();
@@ -259,7 +271,7 @@ index ea71ca4..7c09325 100644
              password2 = lc.read().unwrap().config.password.clone();
              if !password2.is_empty() {
                  lc.write().unwrap().password_source = Default::default();
-@@ -4885,7 +4934,8 @@ pub async fn handle_login_from_ui(
+@@ -4885,7 +4939,8 @@ pub async fn handle_login_from_ui(
          hasher.update(password);
          hasher.update(&lc.read().unwrap().hash.salt);
          let res = hasher.finalize();
@@ -269,7 +281,7 @@ index ea71ca4..7c09325 100644
          res[..].into()
      };
      lc.write().unwrap().password = hash_password.clone();
-@@ -5291,6 +5341,12 @@ async fn hc_connection_(
+@@ -5291,6 +5346,12 @@ async fn hc_connection_(
      let host = check_port(&rendezvous_server, RENDEZVOUS_PORT);
      let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
      let key = crate::get_key(true).await;

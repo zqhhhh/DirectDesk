@@ -93,6 +93,10 @@ namespace DirectDesk
                     Test("company release, signed download, activation and portable relaunch target",()=>CompanyUpdateCheck(directory));
                     return 0;
                 }
+                if(args.Length==1 && args[0]=="--native-performance-only")
+                {
+                    RunNativeRustDeskPerformanceChecks(); return 0;
+                }
                 if (args.Length == 1 && args[0] == "--github-account-only")
                 {
                     Test("exact GitHub authorization page and rejection of unsafe browser targets",GitHubAuthorizationUriCheck);
@@ -143,6 +147,7 @@ namespace DirectDesk
                 Test("address pairing, certificate proof, password rotation and scoped reconnect", () => AddressPairingCheck(directory));
                 Test("short device codes, typo validation and compatibility with direct invitations",DeviceCodeCheck);
                 Test("RustDesk receiver IPC frame boundaries, short reads and length caps",RustDeskReceiverFramesCheck);
+                RunNativeRustDeskPerformanceChecks();
                 Test("case-sensitive alphanumeric invitations, legacy decoding, expiry and guessing limits",QuickRulesCheck);
                 Test("manual password, pinned TLS, one-use admission, rotation and trusted devices",()=>ManualPairCheck(directory));
                 Test("Windows audio format, bounded queue and bridge validation",WindowsAudioCheck);

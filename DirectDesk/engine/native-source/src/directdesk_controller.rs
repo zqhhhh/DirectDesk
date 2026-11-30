@@ -1,4 +1,5 @@
 use crate::{
+    client::{Data, Interface},
     directdesk_engine::Output,
     flutter::{self, FlutterSession},
     flutter_ffi::SessionID,
@@ -8,6 +9,7 @@ use crate::{
     },
     ui_session_interface::io_loop,
 };
+use base::message_proto::{Message, Misc, OptionMessage};
 use hbb_common::{anyhow::anyhow, bail, ResultType};
 use scrap::{ImageFormat, ImageRgb};
 use serde::Deserialize;
@@ -32,6 +34,14 @@ enum Command {
         id: String,
         #[serde(default)]
         relay: bool,
+        #[serde(default)]
+        quality: u8,
+        #[serde(default = "default_fps")]
+        fps: u8,
+    },
+    VideoSettings {
+        quality: u8,
+        fps: u8,
     },
     Password {
         password: String,
@@ -63,6 +73,52 @@ enum Credential {
     TwoFactor,
 }
 
+fn default_fps() -> u8 {
+    30
+}
+
+#[derive(Clone, Copy)]
+struct VideoSettings {
+    image_quality: i32,
+    fps: u8,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self { image_quality: 25, fps: default_fps() }
+    }
+}
+
+impl VideoSettings {
+    fn parse(quality: u8, fps: u8) -> ResultType<Self> {
+        let image_quality = match quality {
+            0 => Self::default().image_quality,
+            1 => 50,
+            2 => 80,
+            _ => bail!("跨网画质选项无效。"),
+        };
+        if !matches!(fps, 30 | 60) {
+            bail!("跨网帧率只能设为 30 或 60 帧/秒。");
+        }
+        Ok(Self { image_quality, fps })
+    }
+
+    fn apply(self, session: &Session, fps_limit: u8) {
+        let fps = self.fps.min(fps_limit);
+        // Keep the decoder's adaptive target in sync without writing PeerConfig.
+        *session.lc.read().unwrap().custom_fps.lock().unwrap() = Some(fps as usize);
+        let mut misc = Misc::new();
+        misc.set_option(OptionMessage {
+            custom_image_quality: self.image_quality << 8,
+            custom_fps: i32::from(fps),
+            ..Default::default()
+        });
+        let mut message = Message::new();
+        message.set_misc(misc);
+        session.send(Data::Message(message));
+    }
+}
+
 #[derive(Default)]
 struct Display {
     index: usize,
@@ -77,6 +133,8 @@ struct Remote {
     display: Display,
     secure: bool,
     authenticated: bool,
+    video: VideoSettings,
+    fps_limit: u8,
     keyboard_denied: bool,
     credential: Option<Credential>,
     close_reason: Option<String>,
@@ -142,6 +200,54 @@ impl Observer {
         self.event(json!({"event": "permissions", "keyboard": allowed, "mouse": allowed}));
     }
 
+    fn set_video(&self, settings: VideoSettings) {
+        let mut remote = self.0.remote.lock().unwrap();
+        remote.video = settings;
+        if remote.secure && remote.authenticated {
+            if let Some(session) = self.session() {
+                settings.apply(&session, remote.fps_limit);
+            }
+        }
+    }
+
+    fn stream_metrics(&self, fields: &HashMap<&str, Value>) {
+        let remote = self.0.remote.lock().unwrap();
+        if !remote.secure || !remote.authenticated {
+            return;
+        }
+        let display = remote.display.index;
+        drop(remote);
+        let field = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("");
+        let mut metrics = serde_json::Map::new();
+        if let Ok(rtt) = field("delay").parse::<u32>() {
+            if rtt > 0 {
+                metrics.insert("rtt".to_owned(), json!(rtt));
+            }
+        }
+        if let Ok(fps_by_display) = serde_json::from_str::<HashMap<usize, u32>>(field("fps")) {
+            if let Some(fps) = fps_by_display.get(&display) {
+                metrics.insert("fps".to_owned(), json!(fps));
+            }
+        }
+        if let Some(speed) = field("speed")
+            .strip_suffix("kB/s")
+            .and_then(|speed| speed.parse::<f64>().ok())
+            .filter(|speed| speed.is_finite() && *speed >= 0.0)
+        {
+            // Upstream labels KiB/s as kB/s. Report decimal kilobits per second.
+            let kbps = (speed * 8192.0).round() / 1000.0;
+            metrics.insert("kbps".to_owned(), json!(kbps));
+        }
+        let codec = field("codec_format");
+        if !codec.is_empty() && codec.len() <= 32 {
+            metrics.insert("codec".to_owned(), json!(codec));
+        }
+        if !metrics.is_empty() {
+            metrics.insert("event".to_owned(), json!("stream-metrics"));
+            self.event(Value::Object(metrics));
+        }
+    }
+
     fn finish(&self, text: &str) {
         let reason = {
             let mut remote = self.0.remote.lock().unwrap();
@@ -166,19 +272,31 @@ impl Observer {
         match name {
             "connection_ready" => {
                 let secure = field("secure") == "true";
+                let direct = field("direct") == "true";
+                // Match RustDesk's custom-FPS limits on public relays.
+                let fps_limit = if !direct && crate::using_public_server() { 30 } else { 60 };
                 let mut remote = self.0.remote.lock().unwrap();
                 remote.secure = secure;
                 remote.authenticated = false;
+                remote.fps_limit = fps_limit;
                 remote.close_reason = None;
                 drop(remote);
                 if secure {
-                    self.status(if field("direct") == "true" {
+                    let transport: String = field("stream_type").chars().take(32).collect();
+                    self.event(json!({
+                        "event": "connection-metrics",
+                        "direct": direct,
+                        "transport": transport,
+                        "fpsLimit": fps_limit,
+                    }));
+                    self.status(if direct {
                         "加密直连已建立，正在验证。"
                     } else {
                         "加密中继已建立，正在验证。"
                     });
                 }
             }
+            "update_quality_status" => self.stream_metrics(fields),
             "sync_peer_info" => {
                 let mut remote = self.0.remote.lock().unwrap();
                 let displays = serde_json::from_str::<Vec<Value>>(field("displays"));
@@ -203,6 +321,9 @@ impl Observer {
                 remote.authenticated = true;
                 remote.credential = None;
                 let allowed = remote.input_allowed();
+                if let Some(session) = self.session() {
+                    remote.video.apply(&session, remote.fps_limit);
+                }
                 drop(remote);
                 self.status("验证通过，正在接收画面。");
                 self.permissions(allowed);
@@ -502,13 +623,20 @@ pub(crate) fn run(mut input: impl BufRead, output: Output) -> ResultType<()> {
             let command = serde_json::from_slice::<Command>(&line);
             line.fill(0);
             match command {
-                Ok(Command::Connect { id, relay }) if controller.is_none() => {
+                Ok(Command::Connect { id, relay, quality, fps }) if controller.is_none() => {
+                    observer.set_video(VideoSettings::parse(quality, fps)?);
                     controller = Some(Controller::start(&id, relay, observer.clone())?);
                 }
                 Ok(Command::Close) => break,
                 Ok(command) => {
                     let Some(controller) = controller.as_mut() else { continue; };
                     match command {
+                        Command::VideoSettings { quality, fps } => {
+                            match VideoSettings::parse(quality, fps) {
+                                Ok(settings) => observer.set_video(settings),
+                                Err(error) => observer.status(error.to_string()),
+                            }
+                        }
                         Command::Password { password } if !password.is_empty() && password.len() <= 256 => {
                             if observer.take_credential(Credential::Password) {
                                 controller.session.login(String::new(), String::new(), password, false);

@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -12,12 +11,57 @@ using System.Web.Script.Serialization;
 
 namespace DirectDesk
 {
-    internal sealed class NativeRustDeskFrame
+    internal sealed class NativeRustDeskFrame : IDisposable
     {
         internal readonly int Width, Height, Stride;
         internal readonly byte[] Pixels;
-        internal NativeRustDeskFrame(int width,int height,int stride,byte[] pixels)
-        { Width=width; Height=height; Stride=stride; Pixels=pixels; }
+        private NativeRustDeskFramePool owner;
+
+        internal NativeRustDeskFrame(NativeRustDeskFramePool owner,int width,int height,int stride,byte[] pixels)
+        { this.owner=owner; Width=width; Height=height; Stride=stride; Pixels=pixels; }
+
+        public void Dispose()
+        {
+            var pool=Interlocked.Exchange(ref owner,null);
+            if(pool!=null) pool.Return(Pixels);
+        }
+    }
+
+    internal sealed class NativeRustDeskFramePool
+    {
+        private readonly object gate=new object();
+        private byte[] spare;
+        private bool stopped;
+
+        internal NativeRustDeskFrame Rent(int width,int height,int stride)
+        {
+            int size=checked(stride*height);
+            byte[] buffer;
+            lock(gate)
+            {
+                buffer=spare;
+                spare=null;
+            }
+            if(buffer==null || buffer.Length!=size) buffer=new byte[size];
+            return new NativeRustDeskFrame(this,width,height,stride,buffer);
+        }
+
+        internal void Return(byte[] buffer)
+        {
+            lock(gate)
+            {
+                if(!stopped && spare==null) spare=buffer;
+            }
+        }
+
+        internal void Stop()
+        {
+            lock(gate)
+            {
+                stopped=true;
+                spare=null;
+            }
+        }
     }
 
     internal sealed class NativeRustDeskEngine : IDisposable
@@ -26,7 +70,8 @@ namespace DirectDesk
         private static readonly Encoding Utf8=new UTF8Encoding(false,true);
         private readonly Process process;
         private readonly RustDeskProcess owner;
-        private readonly BlockingCollection<string> pending=new BlockingCollection<string>(256);
+        private readonly NativeRustDeskCommandQueue pending=new NativeRustDeskCommandQueue();
+        private readonly NativeRustDeskFramePool framePool=new NativeRustDeskFramePool();
         private readonly TaskCompletionSource<bool> finished=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly string mode;
         private int started, stopped, closed, closing, hello;
@@ -106,12 +151,13 @@ namespace DirectDesk
             if(fields.Length%2!=0) throw new ArgumentException("Engine command fields.");
             for(int i=0;i<fields.Length;i+=2) values.Add((string)fields[i],fields[i+1]);
             string line=new JavaScriptSerializer { MaxJsonLength=ControlLimit,RecursionLimit=8 }.Serialize(values);
-            try
-            {
-                if(!pending.TryAdd(line) && Volatile.Read(ref stopped)==0)
-                    Finish("跨网引擎指令队列已满。请重新连接。");
-            }
-            catch (InvalidOperationException) { if(Volatile.Read(ref stopped)==0) throw; }
+            if(!pending.TryAdd(line) && Volatile.Read(ref stopped)==0)
+                Finish("跨网引擎指令队列已满。请重新连接。");
+        }
+
+        internal bool SendPointerMove(int x,int y)
+        {
+            return Volatile.Read(ref stopped)==0 && pending.TryMove(x,y);
         }
 
         private void Write(Stream input)
@@ -121,7 +167,8 @@ namespace DirectDesk
                 using(var writer=new StreamWriter(input,Utf8) { AutoFlush=true,NewLine="\n" })
                 {
                     writer.WriteLine("DIRECTDESK/1");
-                    foreach(string line in pending.GetConsumingEnumerable()) writer.WriteLine(line);
+                    string line;
+                    while((line=pending.Take())!=null) writer.WriteLine(line);
                 }
             }
             catch (Exception) { if(Volatile.Read(ref stopped)==0) Finish("向跨网引擎发送指令失败。"); }
@@ -133,9 +180,11 @@ namespace DirectDesk
             try
             {
                 var json=new JavaScriptSerializer { MaxJsonLength=ControlLimit,RecursionLimit=12 };
+                var length=new byte[4];
+                var dimensions=new byte[12];
                 while(Volatile.Read(ref stopped)==0)
                 {
-                    byte[] length=Exact(output,4);
+                    Exact(output,length);
                     int count=BitConverter.ToInt32(length,0), kind=output.ReadByte();
                     if(count<=1 || kind<0) throw new InvalidDataException();
                     if(kind==0 && count<=ControlLimit+1)
@@ -155,13 +204,24 @@ namespace DirectDesk
                     }
                     else if(ready && mode=="controller" && kind==1 && count>13 && count<=FrameLimit+13)
                     {
-                        byte[] dimensions=Exact(output,12);
+                        Exact(output,dimensions);
                         int width=BitConverter.ToInt32(dimensions,0), height=BitConverter.ToInt32(dimensions,4),
                             stride=BitConverter.ToInt32(dimensions,8);
                         if(width<1 || width>8192 || height<1 || height>8192 || stride<width*4 || stride>width*4+4096 ||
                             (long)stride*height!=count-13) throw new InvalidDataException();
-                        byte[] pixels=Exact(output,count-13);
-                        var handler=Frame; if(handler!=null) handler(new NativeRustDeskFrame(width,height,stride,pixels));
+                        var frame=framePool.Rent(width,height,stride);
+                        try
+                        {
+                            Exact(output,frame.Pixels);
+                            var handler=Frame;
+                            if(handler!=null)
+                            {
+                                // The single viewer owns the lease through display or discard.
+                                handler(frame);
+                                frame=null;
+                            }
+                        }
+                        finally { if(frame!=null) frame.Dispose(); }
                     }
                     else throw new InvalidDataException();
                 }
@@ -176,13 +236,18 @@ namespace DirectDesk
         private static byte[] Exact(Stream stream,int size)
         {
             var bytes=new byte[size];
-            for(int read=0;read<size;)
+            Exact(stream,bytes);
+            return bytes;
+        }
+
+        private static void Exact(Stream stream,byte[] bytes)
+        {
+            for(int read=0;read<bytes.Length;)
             {
-                int next=stream.Read(bytes,read,size-read);
+                int next=stream.Read(bytes,read,bytes.Length-read);
                 if(next==0) throw new EndOfStreamException();
                 read+=next;
             }
-            return bytes;
         }
 
         private void Finish(string reason)
@@ -207,6 +272,7 @@ namespace DirectDesk
         {
             if(Interlocked.Exchange(ref stopped,1)!=0) return;
             pending.CompleteAdding();
+            framePool.Stop();
             owner.Dispose();
             try { process.WaitForExit(300); }
             catch(InvalidOperationException) { }
