@@ -93,6 +93,15 @@ namespace DirectDesk
                     Test("company release, signed download, activation and portable relaunch target",()=>CompanyUpdateCheck(directory));
                     return 0;
                 }
+                if (args.Length == 1 && args[0] == "--github-account-only")
+                {
+                    Test("exact GitHub authorization page and rejection of unsafe browser targets",GitHubAuthorizationUriCheck);
+                    var app = new Application { ShutdownMode=ShutdownMode.OnExplicitShutdown };
+                    var controller = new MainController(directory); app.MainWindow = controller.Window;
+                    try { Test("GitHub account row and initial login action",()=>GitHubAccountRowCheck(controller.Window)); }
+                    finally { controller.Window.Close(); app.Shutdown(); }
+                    return 0;
+                }
                 if (args.Length == 2 && (args[0] == "--layout" || args[0] == "--device-layout" || args[0] == "--recent-layout" || args[0] == "--members-layout"))
                 {
                     Test("WPF windows, navigation and layout", () => Layout(args,directory,false)); return 0;
@@ -140,6 +149,7 @@ namespace DirectDesk
                 Test("authenticated foreground stereo and application microphone routing",()=>AudioSessionCheck(directory));
                 Test("signed update, cancellation, package integrity, repair and portable launch selection",()=>SignedUpdateCheck(directory));
                 Test("HTTPS update address, GitHub asset redirects and manifest limits",()=>InternetUpdateCheck(directory));
+                Test("exact GitHub authorization page and rejection of unsafe browser targets",GitHubAuthorizationUriCheck);
                 Test("clipboard change routing, private formats and newer local copies",TextCopyGuardsCheck);
                 Test("local selection handles, identities and authenticated clipboard downloads",()=>HostClipboardFileCheck(directory));
                 Test("temporary and saved custom modes across restarts, with a 1.6.0 password fixture",()=>PasswordModesAcrossStarts(directory));
@@ -499,13 +509,16 @@ namespace DirectDesk
                 Require(((StackPanel)window.FindName("Page"+page)).Visibility == Visibility.Visible,"navigation");
                 root.Measure(new System.Windows.Size(930,640)); root.Arrange(new Rect(0,0,930,640)); root.UpdateLayout();
                 Require(root.ActualWidth==930 && ((TextBlock)window.FindName("PageTitle")).ActualWidth>0,"layout");
+                UpdateHeaderLayoutCheck(window);
                 root.Measure(new System.Windows.Size(706,470)); root.Arrange(new Rect(0,0,706,470)); root.UpdateLayout();
+                UpdateHeaderLayoutCheck(window);
             }
             Test("unified home page, incoming cross-network setup and automatic numeric ID routing", () => UnifiedConnectionHomeCheck(window));
+            Test("GitHub account row and initial login action", () => GitHubAccountRowCheck(window));
             Test("home input text, horizontal scrolling and star spacing at three render scales", () => HomeInputLayout(window));
             if (args.Length == 2 && (args[0]=="--preview" || args[0]=="--layout" || args[0]=="--device-layout" || args[0]=="--recent-layout" || args[0]=="--members-layout"))
             {
-                ((TextBlock)window.FindName("Machine")).Text="STUDIO-PC  ·  v"+ApplicationUpdate.RunningVersion;
+                ((TextBlock)window.FindName("Machine")).Text="STUDIO-PC";
                 ((TextBlock)window.FindName("Account")).Text="本地账户";
                 ((TextBlock)window.FindName("LocalAddress")).Text="192.0.2.24";
                 ((TextBlock)window.FindName("LocalNetworkName")).Text="以太网 · 更改";

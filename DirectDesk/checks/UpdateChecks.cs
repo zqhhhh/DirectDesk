@@ -150,6 +150,20 @@ namespace DirectDesk
             updates.ActivateRunning(exe,release.Version);
             Require(updates.NewerInstalled(BeforeUpdater)==exe && updates.NewerInstalled(release.Version)==null,"public package could not activate");
         }
+        private static void UpdateHeaderLayoutCheck(Window window)
+        {
+            var header=(FrameworkElement)window.FindName("PageHeader");
+            var button=(Button)window.FindName("AppUpdate");
+            var version=(TextBlock)window.FindName("AppVersion");
+            var title=(TextBlock)window.FindName("PageTitle");
+            var bounds=button.TransformToAncestor(header).TransformBounds(new Rect(button.RenderSize));
+            var versionBounds=version.TransformToAncestor(header).TransformBounds(new Rect(version.RenderSize));
+            var titleBounds=title.TransformToAncestor(header).TransformBounds(new Rect(title.RenderSize));
+            Require(bounds.Height>=34 && Math.Abs(bounds.Right-header.ActualWidth)<2 &&
+                titleBounds.Right<=versionBounds.Left && versionBounds.Right<bounds.Left && version.Text=="v"+ApplicationUpdate.RunningVersion,
+                "check for updates overlaps the heading or is outside the top-right header");
+        }
+
         private static void UpdateWindowCheck(string root)
         {
             string feed=Path.Combine(root,"ui-update-feed"),home=Path.Combine(root,"ui-update-home");
@@ -162,12 +176,15 @@ namespace DirectDesk
                 {
                     SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
                     ShowForCheck(window);
-                    var button=(Button)window.FindName("AppUpdate"); var note=(TextBlock)window.FindName("Feedback");
+                    var button=(Button)window.FindName("AppUpdate"); var note=(TextBlock)window.FindName("UpdateStatus");
+                    Require(note.Visibility==Visibility.Collapsed,"empty update status took up header space");
                     Click(window,"AppUpdate"); PumpUntil(()=>button.IsEnabled && note.Text.Contains("更新"),"offline update button did not recover");
                     WriteTestFeed(feed,key,ApplicationUpdate.RunningVersion);
                     Click(window,"AppUpdate"); PumpUntil(()=>button.IsEnabled && note.Text.Contains("已是最新"),"current version not reported");
                     WriteTestFeed(feed,key,new Version(8,0,0));
                     Click(window,"AppUpdate"); PumpUntil(()=>button.IsEnabled && object.Equals(button.Content,"立即更新"),"new release was not actionable");
+                    Require(note.Visibility==Visibility.Visible && note.Text.Contains("v8.0.0") &&
+                        Equals(button.Background,Ui.Brush("SilverBrush")),"available update was not highlighted next to its version");
                     using(var host=new HostService(Vault.GetIdentity(home,false),IPAddress.Loopback,0,TestSource(),false,new ExchangeOptions(),true,new TrustedDevices(home),r=>r.Reply(AccessDecision.AllowOnce)))
                     {
                         main.AttachHost(host);

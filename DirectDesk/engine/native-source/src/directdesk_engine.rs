@@ -87,7 +87,7 @@ impl Output {
 }
 
 pub fn run(mode: &str) -> ResultType<()> {
-    if !matches!(mode, "controller" | "receiver" | "probe") {
+    if !matches!(mode, "controller" | "receiver" | "account" | "probe") {
         hbb_common::bail!("Unknown DirectDesk engine mode");
     }
     let output = Output::new()?;
@@ -113,6 +113,9 @@ pub fn run(mode: &str) -> ResultType<()> {
     *hbb_common::config::APP_DIR.write().unwrap() = profile.to_string_lossy().into_owned();
     if !crate::common::global_init() {
         hbb_common::bail!("RustDesk core initialization failed");
+    }
+    if mode == "account" {
+        return crate::directdesk_account::run(input, output);
     }
     // Use the upstream clipboard, codec and rendezvous code without launching its UI.
     crate::flutter::async_tasks::start_flutter_async_runner();

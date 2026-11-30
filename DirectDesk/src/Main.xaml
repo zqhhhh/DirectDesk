@@ -3,6 +3,29 @@
         Title="直连桌面 · DirectDesk" Width="960" Height="675" MinWidth="720" MinHeight="510"
         WindowStartupLocation="CenterScreen">
   <Window.Resources>
+    <Style x:Key="UpdateAction" TargetType="Button" BasedOn="{StaticResource BaseButton}">
+      <Setter Property="Background" Value="{StaticResource PanelBrush}"/>
+      <Setter Property="MinWidth" Value="122"/>
+      <Setter Property="MinHeight" Value="34"/>
+      <Setter Property="Padding" Value="10,5"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="ContentTemplate"><Setter.Value><DataTemplate>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock x:Name="UpdateIcon" FontFamily="Segoe MDL2 Assets" FontSize="14" Text="&#xE72C;" Margin="0,0,8,0" VerticalAlignment="Center"/>
+          <TextBlock Text="{Binding}" VerticalAlignment="Center"/>
+        </StackPanel>
+        <DataTemplate.Triggers>
+          <DataTrigger Binding="{Binding}" Value="立即更新"><Setter TargetName="UpdateIcon" Property="Text" Value="&#xE896;"/></DataTrigger>
+        </DataTemplate.Triggers>
+      </DataTemplate></Setter.Value></Setter>
+      <Style.Triggers>
+        <Trigger Property="Content" Value="立即更新">
+          <Setter Property="Background" Value="{StaticResource SilverBrush}"/>
+          <Setter Property="BorderBrush" Value="{StaticResource SilverBrush}"/>
+          <Setter Property="Foreground" Value="{StaticResource InkBrush}"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
     <Style x:Key="DisplaySharingSwitch" TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
         <StackPanel x:Name="SwitchBody" Orientation="Horizontal" Background="Transparent">
@@ -37,7 +60,6 @@
           <Border Height="1" Background="{StaticResource SoftLineBrush}" Margin="6,12,6,13"/>
           <TextBlock x:Name="Account" FontSize="13" FontWeight="SemiBold" Margin="8,0,0,3" TextTrimming="CharacterEllipsis" ToolTip="当前 Windows 账户"/>
           <TextBlock x:Name="Machine" FontFamily="{StaticResource DataFont}" Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="8,0" TextTrimming="CharacterEllipsis"/>
-          <Button x:Name="AppUpdate" Style="{StaticResource Inline}" HorizontalAlignment="Left" Padding="5,1" Margin="3,2,0,0" MinHeight="22" Content="检查更新" ToolTip="检查 DirectDesk 新版本"/>
           <StackPanel Orientation="Horizontal" Margin="8,6,0,0"><Ellipse x:Name="StatusDot" Fill="{StaticResource DimBrush}" Width="6" Height="6" Margin="0,0,7,0"/>
             <TextBlock x:Name="LocalState" Text="本机未共享" Foreground="{StaticResource DimBrush}" FontSize="12"/></StackPanel>
         </StackPanel>
@@ -53,10 +75,23 @@
       </DockPanel>
     </Border>
     <DockPanel Grid.Column="1" Margin="26,19,22,10">
-      <StackPanel DockPanel.Dock="Top" Margin="0,0,0,13">
-        <TextBlock x:Name="PageTitle" FontSize="27" FontWeight="SemiBold"/>
-        <TextBlock x:Name="PageIntro" Style="{StaticResource Hint}" Margin="0,3,0,0"/>
-      </StackPanel>
+      <Grid x:Name="PageHeader" DockPanel.Dock="Top" Margin="0,0,3,13">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel Margin="0,0,12,0">
+          <TextBlock x:Name="PageTitle" FontSize="27" FontWeight="SemiBold"/>
+          <TextBlock x:Name="PageIntro" Style="{StaticResource Hint}" Margin="0,3,0,0"/>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,3,0,0">
+          <TextBlock x:Name="AppVersion" FontSize="12" FontFamily="{StaticResource DataFont}" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,10,0" ToolTip="当前版本"/>
+          <Button x:Name="AppUpdate" Style="{StaticResource UpdateAction}" Content="检查更新"/>
+        </StackPanel>
+        <TextBlock x:Name="UpdateStatus" Grid.Row="1" Grid.ColumnSpan="2" HorizontalAlignment="Right" MaxWidth="398" FontSize="12" Margin="0,4,0,0" TextAlignment="Right" AutomationProperties.LiveSetting="Polite">
+          <TextBlock.Style><Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+            <Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers>
+          </Style></TextBlock.Style>
+        </TextBlock>
+      </Grid>
       <TextBlock x:Name="Feedback" DockPanel.Dock="Bottom" Style="{StaticResource Hint}" FontSize="13" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"/>
       <ScrollViewer x:Name="Scroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <Grid Margin="0,0,3,0">
@@ -214,9 +249,13 @@
               <WrapPanel x:Name="RustConnectionActions" Margin="0,4,0,0" Visibility="Collapsed">
                 <Button x:Name="RustRetryRelay" Content="用中继重试" Style="{StaticResource Quiet}" Margin="0,0,8,4" ToolTip="双方均已就绪，但连接一直超时或无法建立时使用"/>
               </WrapPanel>
+              <WrapPanel x:Name="NativeRustAccountRow" Margin="0,7,0,0" Visibility="Collapsed">
+                <Button x:Name="NativeRustAccountButton" Content="GitHub 登录" Style="{StaticResource Quiet}" Margin="0,0,8,3" ToolTip="登录 RustDesk 公共数字码服务"/>
+                <TextBlock x:Name="NativeRustAccountState" Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="0,0,0,3" AutomationProperties.LiveSetting="Polite"/>
+              </WrapPanel>
               <Expander x:Name="RustTroubleshoot" Header="跨网连接不上？" Margin="0,2,0,0" Visibility="Collapsed">
                 <StackPanel Margin="0,4,0,0">
-                  <TextBlock Text="请确认家里电脑保持开机，两台电脑的 RustDesk 都显示「就绪」，并使用同一套服务。若一端配置了自建服务器，另一端也要填写同样的服务器和公钥。" Style="{StaticResource Hint}"/>
+                  <TextBlock x:Name="RustTroubleshootNote" Text="请确认家里电脑保持开机，两台电脑的 RustDesk 都显示「就绪」，并使用同一套服务。若一端配置了自建服务器，另一端也要填写同样的服务器和公钥。" Style="{StaticResource Hint}"/>
                   <TextBlock Text="两边均就绪但连接超时，可点「用中继重试」。如果服务一直未就绪，也可在两台电脑通过 VPN 互通后，用对方的 VPN 地址或连接邀请直连。" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
                 </StackPanel>
               </Expander>

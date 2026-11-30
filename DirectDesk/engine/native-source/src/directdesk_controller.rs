@@ -232,6 +232,11 @@ impl Observer {
                 }
             }
             "msgbox" => match field("type") {
+                "directdesk-account-required" => {
+                    let text = field("text");
+                    self.0.remote.lock().unwrap().close_reason = Some(text.to_owned());
+                    self.event(json!({"event":"account-required","text":text}));
+                }
                 "input-password" | "re-input-password" => {
                     let mut remote = self.0.remote.lock().unwrap();
                     if !remote.secure {

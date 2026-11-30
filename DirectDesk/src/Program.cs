@@ -23,8 +23,8 @@ using Forms = System.Windows.Forms;
 [assembly: AssemblyDescription("个人 Windows 远程桌面与文件收发")]
 [assembly: AssemblyProduct("DirectDesk")]
 #if DIRECTDESK_NATIVE_ENGINE
-[assembly: AssemblyVersion("1.12.0.0")]
-[assembly: AssemblyFileVersion("1.12.0.0")]
+[assembly: AssemblyVersion("1.12.2.0")]
+[assembly: AssemblyFileVersion("1.12.2.0")]
 #else
 [assembly: AssemblyVersion("1.11.8.0")]
 [assembly: AssemblyFileVersion("1.11.8.0")]
@@ -180,7 +180,8 @@ namespace DirectDesk
             using (var xml = Assembly.GetExecutingAssembly().GetManifestResourceStream("DirectDesk.Main.xaml"))
                 Window = (Window)XamlReader.Load(xml);
             Ui.StyleWindow(Window);
-            T<TextBlock>("Machine").Text = Environment.MachineName + "  ·  v" + ApplicationUpdate.RunningVersion;
+            T<TextBlock>("Machine").Text = Environment.MachineName;
+            T<TextBlock>("AppVersion").Text = "v" + ApplicationUpdate.RunningVersion;
             T<TextBlock>("Account").Text = Environment.UserName;
             for (int i = 0; i < Pages.Length; i++) { int index = i; On("Nav" + Pages[i], () => Page(index)); }
             var quality = T<ComboBox>("ConnectQuality"); quality.ItemsSource = Quality.All; quality.SelectedIndex = 0;
@@ -622,6 +623,7 @@ namespace DirectDesk
                 MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) { e.Cancel = true; return; }
             closing = true; Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
             StopRustReceiver();
+            StopNativeRustAccount();
             StopClipboardListener();
             if(updateCancellation!=null) updateCancellation.Cancel();
             if (pending != null) pending.Dispose(); if (host != null) host.Dispose(); if (viewer != null) viewer.Close();

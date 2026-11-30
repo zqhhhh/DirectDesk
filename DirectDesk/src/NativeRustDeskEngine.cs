@@ -42,7 +42,7 @@ namespace DirectDesk
 
         internal static NativeRustDeskEngine Start(string mode)
         {
-            if(mode!="controller" && mode!="receiver" && mode!="probe") throw new ArgumentException("Engine mode.");
+            if(mode!="controller" && mode!="receiver" && mode!="account" && mode!="probe") throw new ArgumentException("Engine mode.");
             string path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"RustDesk","DirectDeskEngine.exe");
             using(var expected=typeof(NativeRustDeskEngine).Assembly.GetManifestResourceStream("DirectDesk.NativeEngineDigest"))
             {
@@ -66,7 +66,8 @@ namespace DirectDesk
                 CreateNoWindow=true, UseShellExecute=false, WorkingDirectory=Path.GetDirectoryName(path),
                 RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
             };
-            start.EnvironmentVariables["DIRECTDESK_RUST_PROFILE"]=Path.Combine(Vault.DirectoryPath,"RustEngine",mode,"config");
+            string profile=mode=="account" ? "controller" : mode;
+            start.EnvironmentVariables["DIRECTDESK_RUST_PROFILE"]=Path.Combine(Vault.DirectoryPath,"RustEngine",profile,"config");
             process=Process.Start(start);
             if(process==null) throw new InvalidOperationException("无法启动原生跨网引擎。");
             try { owner=RustDeskProcess.OwnRunning(process); }

@@ -50,7 +50,7 @@ if($NativeEngine) {
     $digest=Join-Path $outDir 'NativeEngine.sha256'
     [IO.File]::WriteAllText($digest,(Get-FileHash -LiteralPath $installed).Hash,[Text.Encoding]::ASCII)
     $nativeManifest=Join-Path $outDir 'native-app.manifest'
-    $content=[IO.File]::ReadAllText($manifest).Replace('version="1.11.8.0"','version="1.12.0.0"')
+    $content=[IO.File]::ReadAllText($manifest).Replace('version="1.11.8.0"','version="1.12.2.0"')
     [IO.File]::WriteAllText($nativeManifest,$content,[Text.UTF8Encoding]::new($false))
     $manifest=$nativeManifest
     $nativeResources=@('/define:DIRECTDESK_NATIVE_ENGINE',('/resource:'+$digest+',DirectDesk.NativeEngineDigest'))

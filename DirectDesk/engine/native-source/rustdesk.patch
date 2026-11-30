@@ -19,7 +19,7 @@ index 56cbcae..651461c 100644
   "anyhow",
   "bitflags 1.3.2",
 diff --git a/Cargo.toml b/Cargo.toml
-index 625f45d..0b1a4d7 100644
+index 625f45d..1ba5acf 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -20,8 +20,14 @@ path = "src/naming.rs"
@@ -46,7 +46,15 @@ index 625f45d..0b1a4d7 100644
  
  system_shutdown = "4.0"
  qrcode-generator = "4.1"
-@@ -125,6 +131,10 @@ winapi = { version = "0.3", features = [
+@@ -114,6 +120,7 @@ qrcode-generator = "4.1"
+ winapi = { version = "0.3", features = [
+     "winuser",
+     "wincrypt",
++    "dpapi",
+     "shellscalingapi",
+     "pdh",
+     "synchapi",
+@@ -125,6 +132,10 @@ winapi = { version = "0.3", features = [
      "cfgmgr32",
      "ioapiset",
      "winspool",
@@ -57,7 +65,7 @@ index 625f45d..0b1a4d7 100644
  ] }
  windows = { version = "0.61", features = [
      "Wdk_Foundation",
-@@ -218,7 +228,7 @@ android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock" }
+@@ -218,7 +229,7 @@ android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock" }
  
  [workspace]
  members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer"]
@@ -87,10 +95,71 @@ index b4288b2..bf7e6e8 100644
     (VCPKG_TARGET_IS_ANDROID AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm" AND VCPKG_CMAKE_CONFIGURE_OPTIONS MATCHES "ANDROID_ARM_NEON"))
      message(STATUS "Disabling ARM NEON and intrinsics on ${TARGET_TRIPLET}")
 diff --git a/src/client.rs b/src/client.rs
-index ea71ca4..5069aa4 100644
+index ea71ca4..7c09325 100644
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -2837,6 +2837,8 @@ pub struct LoginConfigHandler {
+@@ -843,6 +843,12 @@ impl Client {
+         }
+         log::info!("rendezvous server: {}", rendezvous_server);
+         let mut socket = socket?;
++        #[cfg(all(windows, feature = "directdesk_native"))]
++        let protected_account = crate::directdesk_account::protect_rendezvous(
++            &rendezvous_server, &key, &token,
++        )?;
++        #[cfg(not(all(windows, feature = "directdesk_native")))]
++        let protected_account = false;
+         let mut my_addr = socket.local_addr();
+         let mut signed_id_pk = Vec::new();
+         let mut relay_server = "".to_owned();
+@@ -886,7 +892,9 @@ impl Client {
+                 }
+             }
+         }
+-        if !exchanged && legacy_secure {
++        if !exchanged && protected_account {
++            secure_tcp_required(&mut socket, &key).await?;
++        } else if !exchanged && legacy_secure {
+             secure_tcp(&mut socket, &key)
+                 .await
+                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
+@@ -1004,6 +1012,10 @@ impl Client {
+                     Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
+                         if ph.socket_addr.is_empty() {
+                             if !ph.other_failure.is_empty() {
++                                #[cfg(all(windows, feature = "directdesk_native"))]
++                                if crate::directdesk_account::is_account_refusal(&rendezvous_server, &ph.other_failure) {
++                                    return Err(crate::directdesk_account::AccountRequired.into());
++                                }
+                                 bail!(ph.other_failure);
+                             }
+                             match ph.failure.enum_value() {
+@@ -1807,7 +1819,13 @@ impl Client {
+                 .await
+                 .with_context(|| "Failed to connect to rendezvous server")?;
+ 
+-            if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
++            #[cfg(all(windows, feature = "directdesk_native"))]
++            let protected_account = crate::directdesk_account::protect_rendezvous(rendezvous_server, key, token)?;
++            #[cfg(not(all(windows, feature = "directdesk_native")))]
++            let protected_account = false;
++            if protected_account {
++                secure_tcp_required(&mut socket, key).await?;
++            } else if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
+                 secure_tcp(&mut socket, key).await?;
+             }
+ 
+@@ -1838,6 +1856,10 @@ impl Client {
+             {
+                 if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
+                     if !rs.refuse_reason.is_empty() {
++                        #[cfg(all(windows, feature = "directdesk_native"))]
++                        if crate::directdesk_account::is_account_refusal(rendezvous_server, &rs.refuse_reason) {
++                            return Err(crate::directdesk_account::AccountRequired.into());
++                        }
+                         bail!(rs.refuse_reason);
+                     }
+                     succeed = true;
+@@ -2837,6 +2859,8 @@ pub struct LoginConfigHandler {
      hash: Hash,
      password: Vec<u8>, // remember password for reconnect
      pub remember: bool,
@@ -99,7 +168,7 @@ index ea71ca4..5069aa4 100644
      login_method: login_method::LoginMethod,
      config: PeerConfig,
      pub port_forward: (String, i32),
-@@ -2896,6 +2898,23 @@ impl Deref for LoginConfigHandler {
+@@ -2896,6 +2920,23 @@ impl Deref for LoginConfigHandler {
  }
  
  impl LoginConfigHandler {
@@ -123,7 +192,7 @@ index ea71ca4..5069aa4 100644
      pub(crate) fn set_hash(&mut self, hash: Hash) {
          self.hash = hash;
      }
-@@ -3841,7 +3860,9 @@ impl LoginConfigHandler {
+@@ -3841,7 +3882,9 @@ impl LoginConfigHandler {
          let my_platform = hbb_common::whoami::platform().to_string();
          #[cfg(target_os = "android")]
          let my_platform = "Android".into();
@@ -134,7 +203,7 @@ index ea71ca4..5069aa4 100644
              crate::get_hwid()
          } else {
              Bytes::new()
-@@ -4696,8 +4717,9 @@ pub async fn handle_hash(
+@@ -4696,8 +4739,9 @@ pub async fn handle_hash(
      }
      // last password
      let mut password = lc.read().unwrap().password.clone();
@@ -145,7 +214,7 @@ index ea71ca4..5069aa4 100644
          if !password_preset.is_empty() {
              let mut hasher = Sha256::new();
              hasher.update(password_preset);
-@@ -4709,7 +4731,12 @@ pub async fn handle_hash(
+@@ -4709,7 +4753,12 @@ pub async fn handle_hash(
      }
      // shared password
      // Currently it's used only when click shared ab peer card
@@ -159,7 +228,7 @@ index ea71ca4..5069aa4 100644
      if let Some(shared_password) = shared_password {
          if !shared_password.is_empty() {
              let mut hasher = Sha256::new();
-@@ -4721,18 +4748,18 @@ pub async fn handle_hash(
+@@ -4721,18 +4770,18 @@ pub async fn handle_hash(
          }
      }
      // peer config password
@@ -181,7 +250,7 @@ index ea71ca4..5069aa4 100644
          let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
          if !p.is_empty() {
              let mut hasher = Sha256::new();
-@@ -4872,7 +4899,7 @@ pub async fn handle_login_from_ui(
+@@ -4872,7 +4921,7 @@ pub async fn handle_login_from_ui(
  ) -> ResultType<()> {
      let mut hash_password = if password.is_empty() {
          let mut password2 = lc.read().unwrap().password.clone();
@@ -190,7 +259,7 @@ index ea71ca4..5069aa4 100644
              password2 = lc.read().unwrap().config.password.clone();
              if !password2.is_empty() {
                  lc.write().unwrap().password_source = Default::default();
-@@ -4885,7 +4912,8 @@ pub async fn handle_login_from_ui(
+@@ -4885,7 +4934,8 @@ pub async fn handle_login_from_ui(
          hasher.update(password);
          hasher.update(&lc.read().unwrap().hash.salt);
          let res = hasher.finalize();
@@ -200,6 +269,38 @@ index ea71ca4..5069aa4 100644
          res[..].into()
      };
      lc.write().unwrap().password = hash_password.clone();
+@@ -5291,6 +5341,12 @@ async fn hc_connection_(
+     let host = check_port(&rendezvous_server, RENDEZVOUS_PORT);
+     let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
+     let key = crate::get_key(true).await;
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    {
++        crate::directdesk_account::protect_rendezvous(&rendezvous_server, &key, &token)?;
++        secure_tcp_required(&mut conn, &key).await?;
++    }
++    #[cfg(not(all(windows, feature = "directdesk_native")))]
+     crate::secure_tcp(&mut conn, &key).await?;
+     let mut msg_out = RendezvousMessage::new();
+     msg_out.set_hc(HealthCheck {
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 1b197a8..ddab8a2 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -444,6 +444,14 @@ impl<T: InvokeUiSession> Remote<T> {
+                 }
+             }
+             Err(err) => {
++                #[cfg(all(windows, feature = "directdesk_native"))]
++                if err.is::<crate::directdesk_account::AccountRequired>() {
++                    crate::directdesk_account::reject_token(token);
++                    self.handler.msgbox("directdesk-account-required", "", &err.to_string(), "");
++                } else {
++                    self.handler.on_establish_connection_error(err.to_string());
++                }
++                #[cfg(not(all(windows, feature = "directdesk_native")))]
+                 self.handler.on_establish_connection_error(err.to_string());
+             }
+         }
 diff --git a/src/flutter.rs b/src/flutter.rs
 index 31e6582..19e6d58 100644
 --- a/src/flutter.rs
@@ -325,7 +426,7 @@ index 31e6582..19e6d58 100644
  pub fn update_text_clipboard_required() {
      let is_required = sessions::get_sessions()
 diff --git a/src/lib.rs b/src/lib.rs
-index f6e48a1..e55db9f 100644
+index f6e48a1..1aff1b9 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -35,7 +35,10 @@ pub(crate) mod update_hash;
@@ -340,11 +441,13 @@ index f6e48a1..e55db9f 100644
  mod bridge_generated;
  #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
  pub mod flutter;
-@@ -78,3 +81,10 @@ pub mod privacy_mode;
+@@ -78,3 +81,12 @@ pub mod privacy_mode;
  pub mod virtual_display_manager;
  
  mod kcp_stream;
 +
++#[cfg(all(windows, feature = "directdesk_native"))]
++mod directdesk_account;
 +#[cfg(all(windows, feature = "directdesk_native"))]
 +mod directdesk_controller;
 +#[cfg(all(windows, feature = "directdesk_native"))]
@@ -980,3 +1083,17 @@ index 64e1370..328d12d 100644
  #[cfg(target_os = "android")]
  #[tokio::main(flavor = "current_thread")]
  pub async fn start_listen<T: InvokeUiCM>(
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+index d9146f2..91f618a 100644
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -1977,6 +1977,9 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+     *handler.sender.write().unwrap() = Some(sender.clone());
++    #[cfg(all(windows, feature = "directdesk_native"))]
++    let token = crate::directdesk_account::rendezvous_token();
++    #[cfg(not(all(windows, feature = "directdesk_native")))]
+     let token = LocalConfig::get_option("access_token");
+     let key = crate::get_key(false).await;
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]

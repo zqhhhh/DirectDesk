@@ -4,6 +4,8 @@ DirectDesk 原生跨网版由 WPF 显示跨网接收、连接授权和远程桌�
 
 原生接收端和控制端分别使用当前 Windows 用户的 `%LOCALAPPDATA%\DirectDesk\RustEngine\receiver\config` 和 `%LOCALAPPDATA%\DirectDesk\RustEngine\controller\config`。设备 ID、口令及服务器设置与独立 RustDesk 各自保存。首次测试请使用试用版首页显示的新数字设备码。试用版默认使用 RustDesk 公共 ID 和中继服务，目前没有独立的服务器设置界面。
 
+1.12.1 及以后版本可在「连接远端设备」中启动 RustDesk 公共服务的 GitHub 登录。系统默认浏览器显示授权页，登录状态与会话使用同一控制端引擎配置。连接码、设备口令和被控端批准继续在 DirectDesk 内处理。点击「退出登录」可清除控制端登录状态。 [RustDesk 公共服务登录说明](https://github.com/rustdesk/rustdesk/wiki/Login-required-for-public-server)
+
 试用范围是 Windows x64 的跨网桌面画面、键鼠、口令和双重验证，以及接收端的成员授权。文件收发、剪贴板、屏幕墙和多屏切换请使用 DirectDesk 直连或常规版相应功能。接收仅面向当前 Windows 用户的桌面会话。需要系统服务的安全注意序列、提升权限和切换 Windows 登录会话超出试用范围。开启原生接收需要保持 DirectDesk 窗口运行，关闭接收、退出软件或锁定 Windows 会话会停止该功能。
 
 ## 源码和授权

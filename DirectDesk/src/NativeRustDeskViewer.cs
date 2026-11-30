@@ -18,6 +18,8 @@ namespace DirectDesk
         private readonly Image image = new Image { Stretch = Stretch.Uniform, IsHitTestVisible = false };
         private readonly CheckBox input = new CheckBox { Content = "操作键鼠", IsChecked = true, IsEnabled = false };
         private readonly Button disconnect = Ui.Button("断开");
+        private readonly Button accountLogin = Ui.Button("GitHub 登录");
+        private readonly Action accountRequired, signIn;
         private readonly TextBlock status = new TextBlock { TextWrapping = TextWrapping.Wrap };
         private readonly TextBlock authenticationTitle = new TextBlock { FontSize = 19, FontWeight = FontWeights.SemiBold };
         private readonly TextBlock passwordPrompt = new TextBlock { TextWrapping = TextWrapping.Wrap };
@@ -32,10 +34,13 @@ namespace DirectDesk
         private bool keyboardAllowed, mouseAllowed, ended, started, engineDisposed, twoFactorRequired;
         private int mouseX = -1, mouseY = -1;
 
-        internal NativeRustDeskViewer(NativeRustDeskEngine engine, string deviceId, bool relay)
+        internal NativeRustDeskViewer(NativeRustDeskEngine engine, string deviceId, bool relay,
+            Action accountRequired = null, Action signIn = null)
         {
             if (engine == null) throw new ArgumentNullException("engine");
             this.engine = engine;
+            this.accountRequired = accountRequired;
+            this.signIn = signIn;
             Ui.StyleWindow(this);
             Title = "异地连接 " + deviceId + " · 直连桌面";
             FontSize = 13;
@@ -70,6 +75,12 @@ namespace DirectDesk
             disconnect.MinHeight = 29;
             disconnect.Click += (s, e) => Close();
             toolbar.Children.Add(disconnect);
+            accountLogin.Visibility = Visibility.Collapsed;
+            accountLogin.Margin = new Thickness(0,0,6,0);
+            accountLogin.Style = (Style)FindResource("Primary");
+            accountLogin.Click += (s,e) => { Close(); if (signIn != null) signIn(); };
+            DockPanel.SetDock(accountLogin,Dock.Right);
+            toolbar.Children.Add(accountLogin);
             DockPanel.SetDock(input, Dock.Right);
             input.Margin = new Thickness(0, 0, 12, 0);
             input.VerticalAlignment = VerticalAlignment.Center;
@@ -148,6 +159,13 @@ namespace DirectDesk
                     break;
                 case "two-factor-required":
                     PostAuthentication(text, true);
+                    break;
+                case "account-required":
+                    Post(() => {
+                        EndSession("RustDesk 公共服务需要先用 GitHub 登录。登录后将重新连接这个设备。");
+                        if (accountRequired != null) accountRequired();
+                        if (signIn != null) accountLogin.Visibility = Visibility.Visible;
+                    });
                     break;
                 case "permissions":
                     bool keyboard = ReadFlag(values, "keyboard");

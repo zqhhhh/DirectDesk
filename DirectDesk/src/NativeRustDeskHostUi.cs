@@ -31,6 +31,8 @@ namespace DirectDesk
         private void BindNativeRustHost()
         {
             T<Button>("RustOpen").Visibility=Visibility.Collapsed;
+            T<TextBlock>("RustTroubleshootNote").Text="请确认家里的电脑保持开机，且「异地连接本机」显示「网络已就绪」。";
+            BindNativeRustAccount();
             On("RustToggle",ToggleNativeRustHost);
             On("RustCopyId",() => {
                 string value=nativeRustId;
@@ -205,10 +207,12 @@ namespace DirectDesk
             { Feedback("原生异地连接当前支持远程控制。可用地址或邀请使用局域网其他模式。"); return; }
             if(nativeRustViewer!=null && nativeRustViewer.IsVisible) { nativeRustViewer.Activate(); return; }
             if(!nativeViewerShutdown.IsCompleted) { Feedback("上一条异地连接正在关闭，请稍后再连接。"); return; }
+            if(WaitForNativeRustAccount(id,relay)) return;
             var engine=NativeRustDeskEngine.Start("controller");
             try
             {
-                var window=new NativeRustDeskViewer(engine,id,relay);
+                var window=new NativeRustDeskViewer(engine,id,relay,MarkNativeRustAccountRequired,
+                    ()=>StartNativeRustAccount("account-start",id,relay));
                 nativeRustViewer=window;
                 nativeViewerShutdown=engine.Completion;
                 window.Closed+=(s,e)=>{ if(nativeRustViewer==window)nativeRustViewer=null; };
