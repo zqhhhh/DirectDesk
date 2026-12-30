@@ -31,8 +31,29 @@ namespace DirectDesk
             return cursor.Applied<lastInput || (Math.Abs((int)cursor.X-x)<=1+65535/Math.Max(1,cursor.Width-1) &&
                 Math.Abs((int)cursor.Y-y)<=1+65535/Math.Max(1,cursor.Height-1));
         }
-        internal void Set(CursorState current,bool show,bool stretch)
-        { state=current; fill=stretch; draw=show; InvalidateVisual(); }
+        // Hover must never activate a window, capture a local drag or transfer keyboard focus.
+        internal static bool CanHover(Border canvas, MouseEventArgs e)
+        {
+            if (!canvas.IsEnabled || !canvas.IsVisible) return false;
+            if (canvas.IsMouseCaptured) return true;
+            return canvas.IsMouseOver && Mouse.Captured == null && e.LeftButton == MouseButtonState.Released &&
+                e.RightButton == MouseButtonState.Released && e.MiddleButton == MouseButtonState.Released &&
+                e.XButton1 == MouseButtonState.Released && e.XButton2 == MouseButtonState.Released;
+        }
+        internal static Cursor HoverPointer(CursorState state,bool controlling,bool ownPosition)
+        {
+            // The remote pointer may still be on another monitor or belong to a different member.
+            // Always give this viewer a usable pointer, even before the first round trip.
+            if (!controlling || !ownPosition) return Cursors.Arrow;
+            var stock=StockCursor.Get(state.Role);
+            return stock==null ? Cursors.Arrow : stock.Pointer;
+        }
+        internal bool Set(CursorState current,bool show,bool stretch)
+        {
+            // With local prediction there is no overlay to repaint on every pointer delta.
+            if(!draw && !show) return false;
+            state=current; fill=stretch; draw=show; InvalidateVisual(); return true;
+        }
         protected override void OnRender(DrawingContext drawing)
         {
             var desktop=frames.Bitmap;

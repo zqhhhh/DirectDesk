@@ -166,6 +166,13 @@ namespace DirectDesk
                         if (target == null)
                         {
                             fixtureRoot = directory;
+                            string preview=Environment.GetEnvironmentVariable("DIRECTDESK_TEST_INTERACTION_WINDOWS");
+                            if(!string.IsNullOrEmpty(preview))
+                            {
+                                Checks.InteractionWindowChecks(directory,preview);
+                                Stage("verified actual recent popup at 720 and 960, inactive WPF mouse movement through TLS, dual-window focus and two controllers using the private station clipboard");
+                                return;
+                            }
                             Verify(directory);
                             Checks.FileClipboardShellEndToEnd(directory,PasteFromSeparateExplorer);
                         }

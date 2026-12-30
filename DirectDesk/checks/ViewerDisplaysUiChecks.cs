@@ -325,9 +325,9 @@ namespace DirectDesk
             internal static void RequirePrivateStation()
             {
                 var name=new StringBuilder(260); int used; Guid id;
-                const string prefix="DirectDeskDisplaysUi-";
                 Require(GetUserObjectInformation(GetProcessWindowStation(),2,name,name.Capacity*2,out used) &&
-                    name.ToString().StartsWith(prefix,StringComparison.Ordinal) && Guid.TryParseExact(name.ToString().Substring(prefix.Length),"N",out id),
+                    new[]{"DirectDeskDisplaysUi-","DirectDeskClipTest-"}.Any(prefix=>
+                        name.ToString().StartsWith(prefix,StringComparison.Ordinal) && Guid.TryParseExact(name.ToString().Substring(prefix.Length),"N",out id)),
                     "focused display test requires its own noninteractive Windows station");
             }
             internal static void Focus(Window window,UIElement target)
@@ -405,8 +405,9 @@ namespace DirectDesk
                     if(focusedFixture)
                     {
                         DisplayFocusWindow.Focus(viewer,mainCanvas);
-                        Require(!other.IsActive && !(bool)pointer.Invoke(viewer,new object[]{otherCanvas,PointerAction.Move,centre,0}),
-                            "inactive auxiliary HWND forwarded a pointer while the main window was active");
+                        Require(!other.IsActive && (bool)pointer.Invoke(viewer,new object[]{otherCanvas,PointerAction.Move,centre,0})==!watch &&
+                            !other.IsActive && mainCanvas.IsKeyboardFocused,
+                            "auxiliary hover required activation or stole keyboard focus");
                         DisplayFocusWindow.Focus(other,otherCanvas);
                     }
                     bool activeAtPointer=other.IsActive;
@@ -431,13 +432,12 @@ namespace DirectDesk
                     }
                     else
                     {
-                        Require(forwarded==activeAtPointer && keyDown,"auxiliary pointer foreground mismatch or missing authorised keyboard input");
-                        if(!forwarded)
+                        Require(forwarded && keyDown && activeAtPointer==other.IsActive,"hover required a click or changed activation");
+                        if(!activeAtPointer)
                         {
-                            object[] args={otherCanvas,centre,false,(ushort)0,(ushort)0};
-                            var map=typeof(ViewerWindow).GetMethod("MapDisplayPoint",BindingFlags.Instance|BindingFlags.NonPublic);
-                            Require((bool)map.Invoke(viewer,args),"secondary projection lost its mapping");
-                            viewer.ForwardPointer(PointerAction.Move,(ushort)args[3],(ushort)args[4],0);
+                            Require(!(bool)pointer.Invoke(viewer,new object[]{otherCanvas,PointerAction.LeftDown,centre,0}) &&
+                                !(bool)pointer.Invoke(viewer,new object[]{otherCanvas,PointerAction.Wheel,centre,120}),
+                                "hover grant also allowed an inactive click or wheel");
                         }
                         viewer.ForwardKey(0x54,false,false,ModifierKeys.None,false);
                     }

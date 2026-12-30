@@ -14,7 +14,7 @@ namespace DirectDesk
     internal sealed class NativeRustDeskViewer : Window
     {
         private const long MaxFrameBytes = 64L * 1024 * 1024;
-        private readonly NativeRustDeskEngine engine;
+        private readonly INativeViewerChannel engine;
         private readonly Border canvas = new Border { Background = Brushes.Black, Focusable = true, ClipToBounds = true };
         private readonly Image image = new Image { Stretch = Stretch.Uniform, IsHitTestVisible = false };
         private readonly CheckBox input = new CheckBox { Content = "操作键鼠", IsChecked = true, IsEnabled = false };
@@ -27,7 +27,7 @@ namespace DirectDesk
         private readonly ComboBox frameRate = new ComboBox { Width = 94, MinHeight = 29, IsEnabled = false };
         private readonly TextBlock authenticationTitle = new TextBlock { FontSize = 19, FontWeight = FontWeights.SemiBold };
         private readonly TextBlock passwordPrompt = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        private readonly PasswordBox password = new PasswordBox { MaxLength = 256 };
+        private readonly RevealablePasswordField password = new RevealablePasswordField("NetworkPassword","被控端连接口令",256);
         private readonly Border authentication = new Border { Visibility = Visibility.Collapsed };
         private readonly HashSet<int> keys = new HashSet<int>();
         private readonly HashSet<int> buttons = new HashSet<int>();
@@ -41,14 +41,16 @@ namespace DirectDesk
         private int mouseX = -1, mouseY = -1;
         private int nextMouseX, nextMouseY;
         private bool pointerMovePending;
-        private const int DefaultQuality = 0, DefaultFps = 30;
+        internal event Action FirstFrame;
+        internal event Action<int> QualitySelected,FrameRateSelected;
+        private int requestedFps;
         private int fpsLimit = 60;
         private bool applyingRoute;
         private string route;
         private double? rtt, receiveFps, rateKbps;
 
-        internal NativeRustDeskViewer(NativeRustDeskEngine engine, string deviceId, bool relay,
-            Action accountRequired = null, Action signIn = null)
+        internal NativeRustDeskViewer(INativeViewerChannel engine, string deviceId, bool relay,
+            Action accountRequired = null, Action signIn = null, int initialQuality=0, int initialFps=30)
         {
             if (engine == null) throw new ArgumentNullException("engine");
             this.engine = engine;
@@ -62,17 +64,24 @@ namespace DirectDesk
             MinWidth = 500;
             MinHeight = 320;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            quality.ItemsSource = new[] { "流畅", "均衡", "清晰" };
-            quality.SelectedIndex = DefaultQuality;
+            quality.ItemsSource = Quality.NetworkNames;
+            quality.SelectedIndex = Quality.Valid(initialQuality);
+            requestedFps=Quality.ValidFrameRate(initialFps);
             frameRate.ItemsSource = Quality.FrameRates;
-            frameRate.SelectedItem = DefaultFps;
+            frameRate.SelectedItem = requestedFps;
             frameRate.ItemTemplate = (DataTemplate)FindResource("FrameRateOption");
             quality.ToolTip = "远端画质";
             frameRate.ToolTip = "目标帧率，实际帧率随网络和设备变化";
             AutomationProperties.SetName(quality,"异地会话画质");
             AutomationProperties.SetName(frameRate,"异地会话帧率");
-            quality.SelectionChanged += (s,e) => ApplyVideoSettings();
-            frameRate.SelectionChanged += (s,e) => ApplyVideoSettings();
+            quality.SelectionChanged += (s,e) => {
+                if(ApplyVideoSettings() && QualitySelected!=null) QualitySelected(quality.SelectedIndex);
+            };
+            frameRate.SelectionChanged += (s,e) => {
+                if(applyingRoute || fpsLimit<=30 || !(frameRate.SelectedItem is int)) return;
+                requestedFps=(int)frameRate.SelectedItem;
+                if(ApplyVideoSettings() && FrameRateSelected!=null) FrameRateSelected(requestedFps);
+            };
             Content = BuildLayout(deviceId);
             SetStatus(relay ? "正在通过中继连接…" : "正在连接异地设备…");
             BindInput();
@@ -83,9 +92,9 @@ namespace DirectDesk
             Loaded += (s, e) => {
                 if (started || ended) return;
                 started = true;
-                Send("connect", "id", deviceId, "relay", relay, "quality", DefaultQuality, "fps", DefaultFps);
+                Send("connect", "id", deviceId, "relay", relay, "quality", quality.SelectedIndex, "fps", requestedFps);
             };
-            Deactivated += (s, e) => ReleaseInput();
+            Deactivated += (s, e) => { password.Conceal(); ReleaseInput(); };
             Closed += OnWindowClosed;
         }
 
@@ -108,7 +117,7 @@ namespace DirectDesk
             DockPanel.SetDock(input, Dock.Right);
             input.Margin = new Thickness(0, 0, 12, 0);
             input.VerticalAlignment = VerticalAlignment.Center;
-            input.ToolTip = "点击远端画面后，键盘和鼠标将发送到异地设备。";
+            input.ToolTip = "移入画面即可移动鼠标，点击后可使用键盘。";
             input.Unchecked += (s, e) => ReleaseInput();
             toolbar.Children.Add(input);
             DockPanel.SetDock(frameRate, Dock.Right);
@@ -265,10 +274,9 @@ namespace DirectDesk
                 applyingRoute=true;
                 try
                 {
-                    var selected=frameRate.SelectedItem;
                     fpsLimit=limit;
                     frameRate.ItemsSource=limit==30 ? new[]{30} : Quality.FrameRates;
-                    frameRate.SelectedItem=limit==30 ? DefaultFps : selected ?? DefaultFps;
+                    frameRate.SelectedItem=Math.Min(requestedFps,limit);
                     frameRate.ToolTip=limit==30 ? "公共中继最高 30 帧/秒" : "目标帧率，实际帧率随网络和设备变化";
                 }
                 finally { applyingRoute=false; }
@@ -277,10 +285,11 @@ namespace DirectDesk
             RefreshStreamInfo();
         }
 
-        private void ApplyVideoSettings()
+        private bool ApplyVideoSettings()
         {
-            if(applyingRoute || !started || bitmap==null || quality.SelectedIndex<0 || !(frameRate.SelectedItem is int)) return;
-            Send("video-settings","quality",quality.SelectedIndex,"fps",(int)frameRate.SelectedItem);
+            if(applyingRoute || !started || bitmap==null || quality.SelectedIndex<0 || !(frameRate.SelectedItem is int)) return false;
+            // The engine clamps to the negotiated route cap. Keep the preference for a later direct route.
+            return Send("video-settings","quality",quality.SelectedIndex,"fps",requestedFps);
         }
 
         private void RefreshStreamInfo()
@@ -330,13 +339,13 @@ namespace DirectDesk
             password.Clear();
             twoFactorRequired = twoFactor;
             authenticationTitle.Text = twoFactor ? "两步验证" : "验证连接口令";
-            AutomationProperties.SetName(password, twoFactor ? "两步验证码" : "被控端连接口令");
+            password.SetLabel(twoFactor ? "两步验证码" : "被控端连接口令");
             passwordPrompt.Text = string.IsNullOrWhiteSpace(text)
                 ? (twoFactor ? "输入身份验证器显示的验证码。" : "输入被控设备的连接口令。") : text;
             authentication.Visibility = Visibility.Visible;
             SetStatus(twoFactor ? "等待输入两步验证码。" : "等待验证连接口令。");
             RefreshInput();
-            password.Focus();
+            password.FocusInput();
         }
 
         private void SubmitAuthentication()
@@ -418,6 +427,8 @@ namespace DirectDesk
                     DismissAuthentication();
                     SetStatus("异地连接已建立。");
                     RefreshInput();
+                    var connected=FirstFrame; FirstFrame=null;
+                    if(connected!=null) connected();
                 }
             }
             catch (ArgumentException) { EndSession("无法显示异地设备的画面。"); }
@@ -435,6 +446,11 @@ namespace DirectDesk
         {
             get { return !ended && input.IsEnabled && input.IsChecked == true && IsActive && canvas.IsKeyboardFocused; }
         }
+        private bool CanMovePointer
+        {
+            get { return !ended && IsEnabled && input.IsEnabled && input.IsChecked == true && mouseAllowed &&
+                authentication.Visibility != Visibility.Visible && (canvas.IsMouseOver || canvas.IsMouseCaptured); }
+        }
 
         private void BindInput()
         {
@@ -442,7 +458,7 @@ namespace DirectDesk
             canvas.PreviewMouseDown += (s, e) => ForwardButton(e, true);
             canvas.PreviewMouseUp += (s, e) => ForwardButton(e, false);
             canvas.PreviewMouseMove += (s, e) => {
-                if (!CanUseInput || !mouseAllowed) return;
+                if (!CanMovePointer || !ViewerCursor.CanHover(canvas,e)) return;
                 int x, y;
                 if (!MapPointer(e.GetPosition(canvas), canvas.IsMouseCaptured, out x, out y)) return;
                 if(pointerMovePending || x!=mouseX || y!=mouseY) QueuePointerMove(x,y);
@@ -458,7 +474,9 @@ namespace DirectDesk
             canvas.PreviewKeyUp += (s, e) => ForwardKey(e, false);
             canvas.LostKeyboardFocus += (s, e) => ReleaseInput();
             canvas.LostMouseCapture += (s, e) => ReleaseButtons();
-            canvas.MouseLeave += (s, e) => { if (!canvas.IsMouseCaptured) ReleaseButtons(); };
+            canvas.MouseLeave += (s, e) => {
+                if (!canvas.IsMouseCaptured) { ReleaseButtons(); mouseX=mouseY=-1; }
+            };
         }
 
         private void QueuePointerMove(int x,int y)
@@ -475,7 +493,7 @@ namespace DirectDesk
 
         private void FlushPointerMove()
         {
-            if(!pointerMovePending || !CanUseInput || !mouseAllowed)
+            if(!pointerMovePending || !CanMovePointer)
             {
                 ClearPointerMove();
                 return;

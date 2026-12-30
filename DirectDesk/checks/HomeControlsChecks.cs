@@ -65,7 +65,7 @@ namespace DirectDesk
             target.RaiseEvent(new DataObjectPastingEventArgs(data,false,DataFormats.UnicodeText));
             Require(target.Text == "123456789" && directPair.Visibility == Visibility.Collapsed && password.Password.Length == 0 &&
                 relayActions.Visibility == Visibility.Visible && retryRelay.IsEnabled && troubleshoot.Visibility == Visibility.Visible &&
-                !quality.IsEnabled && !fps.IsEnabled && modeHelp.Text.Contains(nativeEngine ? "直连桌面" : "RustDesk"),
+                quality.IsEnabled==nativeEngine && fps.IsEnabled==nativeEngine && modeHelp.Text.Contains(nativeEngine ? "直连桌面" : "RustDesk"),
                 "numeric ID did not switch the shared input to cross-network mode");
 
             files.IsChecked = true;
@@ -111,6 +111,11 @@ namespace DirectDesk
                     var scroller = (ScrollViewer)input.Template.FindName("PART_ContentHost",input);
                     var viewport = (FrameworkElement)scroller.Template.FindName("PART_ScrollContentPresenter",scroller);
                     Point starStart = star.TranslatePoint(new Point(),input);
+                    var recent=(Button)window.FindName("ChooseRecent");
+                    Point arrowStart=recent.TranslatePoint(new Point(),input);
+                    Require(recent.ActualWidth>=26 && starStart.X+star.ActualWidth<=arrowStart.X &&
+                        arrowStart.X+recent.ActualWidth<=input.ActualWidth && arrowStart.Y>=0 &&
+                        arrowStart.Y+recent.ActualHeight<=input.ActualHeight,"recent arrow overlaps favorite or spills out of input");
                     Require(hint.Visibility == Visibility.Collapsed && viewport.ActualHeight >= 19,"typed connection text is clipped");
                     Require(viewport.TranslatePoint(new Point(viewport.ActualWidth,0),input).X <= starStart.X,"text viewport overlaps favorite star");
                     foreach (double scale in new[] { 1.0,1.25,1.5 })

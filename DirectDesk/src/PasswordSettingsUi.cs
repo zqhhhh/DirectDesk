@@ -13,11 +13,12 @@ namespace DirectDesk
         private readonly PasswordBox masked=new PasswordBox { MaxLength=128,MinHeight=34,Padding=new Thickness(8) };
         private readonly TextBox plain=new TextBox { MaxLength=128,MinHeight=34,Padding=new Thickness(8),IsUndoEnabled=false };
         private readonly Button eye;
-        private readonly string label;
+        private string label;
 
-        internal RevealablePasswordField(string name,string fieldLabel)
+        internal RevealablePasswordField(string name,string fieldLabel,int maximum=128)
         {
             label=fieldLabel;
+            masked.MaxLength=plain.MaxLength=maximum;
             masked.Name=name;
             plain.Name=name+"Visible";
             AutomationProperties.SetName(masked,label);
@@ -40,6 +41,11 @@ namespace DirectDesk
         }
         private bool Revealed { get { return plain.Visibility==Visibility.Visible; } }
         internal string Password { get { return Revealed ? plain.Text : masked.Password; } }
+        internal void SetLabel(string value)
+        {
+            label=value; AutomationProperties.SetName(masked,label); AutomationProperties.SetName(plain,label);
+            SetRevealed(Revealed);
+        }
         internal void FocusInput() { if(Revealed) plain.Focus(); else masked.Focus(); }
         private void SetRevealed(bool show)
         {

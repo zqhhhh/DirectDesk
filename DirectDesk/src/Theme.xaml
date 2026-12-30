@@ -202,6 +202,19 @@
     </Trigger></Style.Triggers>
   </Style>
   <Style TargetType="Expander"><Setter Property="Foreground" Value="{StaticResource MutedBrush}"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
+  <DataTemplate x:Key="RecentConnectionRow">
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel Margin="0,0,12,0">
+        <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
+        <TextBlock Text="{Binding AddressText}" TextTrimming="CharacterEllipsis" FontFamily="{StaticResource DataFont}" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+      </StackPanel>
+      <StackPanel Grid.Column="1" HorizontalAlignment="Right">
+        <TextBlock Text="{Binding ModeText}" TextAlignment="Right"/>
+        <TextBlock Text="{Binding LastSeenText}" FontSize="12" TextAlignment="Right" Foreground="{StaticResource MutedBrush}"/>
+      </StackPanel>
+    </Grid>
+  </DataTemplate>
   <Style x:Key="ToolMenu" TargetType="ContextMenu">
     <Setter Property="Foreground" Value="{StaticResource TextBrush}"/><Setter Property="FontFamily" Value="{StaticResource InterfaceFont}"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu"><Border Padding="4" CornerRadius="6" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" Background="{StaticResource PanelBrush}"><StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/></Border></ControlTemplate></Setter.Value></Setter>

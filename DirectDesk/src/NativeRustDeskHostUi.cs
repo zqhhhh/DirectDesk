@@ -212,7 +212,10 @@ namespace DirectDesk
             try
             {
                 var window=new NativeRustDeskViewer(engine,id,relay,MarkNativeRustAccountRequired,
-                    ()=>StartNativeRustAccount("account-start",id,relay));
+                    ()=>StartNativeRustAccount("account-start",id,relay),T<ComboBox>("ConnectQuality").SelectedIndex,(int)T<ComboBox>("ConnectFps").SelectedItem);
+                window.QualitySelected+=index=>T<ComboBox>("ConnectQuality").SelectedIndex=index;
+                window.FrameRateSelected+=rate=>T<ComboBox>("ConnectFps").SelectedItem=rate;
+                window.FirstFrame+=()=>Safe(()=>{ recentConnections.RecordNumeric(id); RefreshRecentIfVisible(); });
                 nativeRustViewer=window;
                 nativeViewerShutdown=engine.Completion;
                 window.Closed+=(s,e)=>{ if(nativeRustViewer==window)nativeRustViewer=null; };

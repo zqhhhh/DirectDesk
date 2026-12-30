@@ -63,6 +63,12 @@ namespace DirectDesk
         private readonly List<PeerSession> active = new List<PeerSession>();
         private readonly HashSet<ConnectionRequest> pending = new HashSet<ConnectionRequest>();
         private readonly DesktopInputGroup inputGroup = new DesktopInputGroup();
+        private readonly RemoteTextCopy clipboardRouter;
+        private void UpdateClipboardScope()
+        {
+            // Called with gate held. File-only and view-only members cannot inject a copy gesture.
+            clipboardRouter.SetShared(active.Count(p=>!p.Closing && (p.Access & ShareAccess.Control)!=0)>1);
+        }
         private bool allowCollaboration;
         internal bool AllowCollaboration { get { lock(gate) return allowCollaboration; } }
         internal void SetCollaboration(bool allow)
@@ -99,6 +105,7 @@ namespace DirectDesk
         {
             if (trustedDevices == null || confirmConnection == null) throw new ArgumentNullException();
             identity = key; sources = ValidateSources(desktops); control = allowControl; exchange = options; confirm = confirmConnection; trusted = trustedDevices;
+            clipboardRouter=options.CopiedText ?? new RemoteTextCopy();
             allowCollaboration=options.AllowCollaboration;
             audioDevices=options.AudioDevices ?? new SessionAudioDevices();
             systemOutput=new SharedSystemAudio(audioDevices);
@@ -352,7 +359,7 @@ namespace DirectDesk
                     if (overview != null) displays = displays.Concat(new[] { HostSource.From(overview) }).ToArray();
                     if (mode == SessionMode.Files) RunFileSession(wire,session.FilePermission);
                     else new HostSession(client, wire, displays, input, quality, frameRate, clipboard ? exchange : new ExchangeOptions(),
-                        mode, Participants,session.FilePermission,exchange.CopiedText,session.ClipboardFiles,inputGroup,
+                        mode, Participants,session.FilePermission,clipboardRouter,session.ClipboardFiles,inputGroup,
                         ()=>!session.Closing,session.Audio==null ? null : (Func<AudioMedia>)(()=>GetAudioPolicy(session))).Run();
                 }
             }
@@ -367,7 +374,7 @@ namespace DirectDesk
                     changed = leaving != null;
                     if (leaving != null)
                     {
-                        active.Remove(leaving);
+                        active.Remove(leaving); UpdateClipboardScope();
                         if(leaving.Audio!=null) leaving.Audio.Stop();
                         if(leaving.ClipboardFiles!=null) leaving.ClipboardFiles.Clear();
                         foreach (var transfer in leaving.Transfers.Keys) transfer.Close();
@@ -433,7 +440,7 @@ namespace DirectDesk
                 if(occupied>=4) return "多人共享最多四人，当前名额已被在线成员或待确认的连接占用。";
                 if (trustedScope)
                 {
-                    active.Add(session); return null;
+                    active.Add(session); UpdateClipboardScope(); return null;
                 }
                 string label = session.Mode == SessionMode.Wall ? "屏幕墙 · 仅观看" : TrustedDevice.Describe(requested);
                 request=new ConnectionRequest(address, session.Device, label, requested);
@@ -448,7 +455,7 @@ namespace DirectDesk
                 {
                     if (stopped || !pending.Remove(request)) return "被控端已取消授权。";
                     if (answer == AccessDecision.TrustDevice) { trusted.Remember(session.Device, requested); paired = true; }
-                    active.Add(session); return null;
+                    active.Add(session); UpdateClipboardScope(); return null;
                 }
             }
             finally
@@ -533,7 +540,7 @@ namespace DirectDesk
         private readonly HostClipboardFiles copiedFiles;
         private readonly DesktopInputGroup.Member memberInput;
         private bool copyNegotiated,fileCopyNegotiated;
-        private int copyIntent,controlKeys;
+        private int copyIntent,controlKeys,shiftKeys;
         internal HostSession(TcpClient tcp, Wire channel, HostSource[] desktops, bool control, int quality, int frameRate, ExchangeOptions options, SessionMode sessionMode, Func<string[]> participantList, SessionFilePermission permission,RemoteTextCopy copy,HostClipboardFiles clipboardFiles,DesktopInputGroup group,Func<bool> stillAllowed,Func<AudioMedia> audioPermission=null)
         {
             client = tcp; wire = channel; sources = desktops; canControl = control; exchange = options; sharedCopy=copy; copiedFiles=clipboardFiles;
@@ -620,16 +627,26 @@ namespace DirectDesk
             if(last.HasValue && last.Value.Same(cursor)) return false;
             wire.Send(Kind.CursorState,cursor.Encode()); last=cursor; return true;
         }
-        private void ClipboardInput(bool mayCopy,bool fileKey=false)
+        private bool ClipboardInput(bool mayCopy,bool fileKey=false,bool key=false)
         {
-            if(sharedCopy!=null && canControl)
-                sharedCopy.Input(this,mayCopy && copyNegotiated ? copyIntent : 0,SendCopiedText,
-                    fileKey && fileCopyNegotiated && !filePermission.Blocked ? (Action<int,string[]>)SendCopiedFiles : null);
-            copyIntent=0;
+            int id=copyNegotiated ? copyIntent : 0; copyIntent=0;
+            if(!canControl || !mayCopy) return true;
+            return sharedCopy.Input(this,id,SendCopiedText,
+                fileKey && fileCopyNegotiated && !filePermission.Blocked ? (Action<int,string[]>)SendCopiedFiles : null,
+                key,CopyNotice);
+        }
+        private void CopyNotice(string message)
+        {
+            if(!ended && allowed()) wire.Send(Kind.Notice,Encoding.UTF8.GetBytes(message));
+        }
+        private void RequireSoloClipboard(int scope)
+        {
+            if((scope&1)!=0 || sharedCopy.Scope!=scope || !allowed() || ended)
+                throw new InvalidOperationException("多人控制时，请在远端选中内容按 Ctrl+C 复制到本机。发送文字请用「输入文字」。");
         }
         private void SendCopiedText(int id,string text)
         {
-            if(!ended && (exchange.DesktopUnlocked==null || exchange.DesktopUnlocked()))
+            if(!ended && allowed() && (exchange.DesktopUnlocked==null || exchange.DesktopUnlocked()))
             {
                 if(copiedFiles!=null) copiedFiles.ForgetSelection();
                 wire.Send(Kind.ClipboardCopyResult,Packet.Make(w=>{ w.Write(id); w.Write(Encoding.UTF8.GetBytes(text)); }));
@@ -637,11 +654,11 @@ namespace DirectDesk
         }
         private void SendCopiedFiles(int id,string[] paths)
         {
-            if(ended || filePermission.Blocked || (exchange.DesktopUnlocked!=null && !exchange.DesktopUnlocked())) return;
+            if(ended || !allowed() || filePermission.Blocked || (exchange.DesktopUnlocked!=null && !exchange.DesktopUnlocked())) return;
             try
             {
                 var offer=copiedFiles.Offer(id,paths);
-                if(!ended && !filePermission.Blocked) wire.Send(Kind.ClipboardFileOffer,offer.Encode());
+                if(!ended && allowed() && !filePermission.Blocked) wire.Send(Kind.ClipboardFileOffer,offer.Encode());
             }
             catch(Exception error)
             {
@@ -654,6 +671,7 @@ namespace DirectDesk
             string lastRoster = null;
             AudioMedia? lastAudioPolicy=null;
             bool showRoster=mode==SessionMode.Collaborate;
+            bool sendScope=false; int lastScope=-1;
             try
             {
                 while (!ended)
@@ -679,6 +697,12 @@ namespace DirectDesk
                             if(stamp==RosterProbe && (mode==SessionMode.Desktop || mode==SessionMode.Watch)) showRoster=true;
                             if(stamp==RemoteTextCopy.Probe && canControl && exchange.CopiedText!=null)
                             { copyNegotiated=true; wire.Send(Kind.ClipboardCopyReady,new byte[0]); }
+                            if(stamp==RemoteTextCopy.ScopeProbe && canControl && exchange.ReadClipboard!=null) sendScope=true;
+                            if(sendScope && (stamp>=0 || stamp==RemoteTextCopy.ScopeProbe))
+                            {
+                                int scope=sharedCopy.Scope;
+                                if(lastScope!=scope) { wire.Send(Kind.ClipboardScope,new[]{(byte)(scope&1)}); lastScope=scope; }
+                            }
                             if(stamp==ClipboardFileOffer.Probe && copyNegotiated && copiedFiles!=null && !filePermission.Blocked)
                             { fileCopyNegotiated=true; wire.Send(Kind.ClipboardFilesReady,new byte[0]); }
                             if(stamp==CursorState.Probe && mode!=SessionMode.Wall) cursorRequested=true;
@@ -725,17 +749,21 @@ namespace DirectDesk
                             if (!canControl || exchange.ReadClipboard == null || exchange.WriteClipboard == null) break;
                             try
                             {
+                                int manualScope=sharedCopy.Scope;
+                                RequireSoloClipboard(manualScope);
                                 if (p.Type == Kind.ClipGet)
                                 {
-                                    byte[] textBytes = Encoding.UTF8.GetBytes(Ui.WithClipboardRetry(exchange.ReadClipboard).GetAwaiter().GetResult());
+                                    string value=Ui.WithClipboardRetry(()=>{ RequireSoloClipboard(manualScope); return exchange.ReadClipboard(); }).GetAwaiter().GetResult();
+                                    RequireSoloClipboard(manualScope);
+                                    byte[] textBytes = Encoding.UTF8.GetBytes(value);
                                     if (textBytes.Length > Packet.TextMax) throw new InvalidOperationException("剪贴板文本超过 256 KiB。");
                                     wire.Send(Kind.ClipData, textBytes);
                                 }
                                 else
                                 {
-                                    if(sharedCopy!=null) sharedCopy.Cancel();
+                                    sharedCopy.Cancel(this);
                                     string incomingText=new UTF8Encoding(false,true).GetString(p.Data);
-                                    Ui.WithClipboardRetry(()=>{ exchange.WriteClipboard(incomingText); return true; }).GetAwaiter().GetResult();
+                                    Ui.WithClipboardRetry(()=>{ RequireSoloClipboard(manualScope); exchange.WriteClipboard(incomingText); return true; }).GetAwaiter().GetResult();
                                     wire.Send(Kind.Notice, Encoding.UTF8.GetBytes("已写入远端剪贴板，可在远端按 Ctrl+V 粘贴。"));
                                 }
                             }
@@ -772,13 +800,30 @@ namespace DirectDesk
                         case Kind.Key:
                             Packet.Check(p.Data.Length == 3 && p.Data[0] != 0 && p.Data[1] <= 1 && p.Data[2] <= 1);
                             byte vk=p.Data[0]; bool down=p.Data[1]!=0,extended=p.Data[2]!=0;
-                            if(input!=null && !memberInput.Key(vk,down,extended,()=>{
+                            string refusal=null;
+                            if(input!=null && !memberInput.TryKey(vk,down,extended,()=>{
                                 int ctrl=vk==0x11 ? 1 : vk==0xA2 ? 2 : vk==0xA3 ? 4 : 0;
-                                if(down) controlKeys|=ctrl; else controlKeys&=~ctrl;
+                                int shift=vk==0x10 ? 1 : vk==0xA0 ? 2 : vk==0xA1 ? 4 : 0;
+                                if(down) { controlKeys|=ctrl; shiftKeys|=shift; }
+                                else { controlKeys&=~ctrl; shiftKeys&=~shift; }
                                 bool copyKey=down && RemoteTextCopy.CopyKey(vk,controlKeys!=0);
-                                ClipboardInput(copyKey,copyKey && (vk==0x43 || vk==0x2D));
+                                if(!ClipboardInput(copyKey,copyKey && (vk==0x43 || vk==0x2D),true))
+                                {
+                                    refusal="另一位成员正在复制。请稍后再按 Ctrl+C。";
+                                    return false;
+                                }
+                                if(down && ((vk==0x56 && controlKeys!=0) || (vk==0x2D && shiftKeys!=0 && controlKeys==0)) &&
+                                    !sharedCopy.CanPaste(this))
+                                {
+                                    refusal="当前远端剪贴板不属于本次复制。请重新复制，或用「输入文字」发送本机内容。";
+                                    return false;
+                                }
                                 input.Key(vk,down,extended);
-                            })) BusyInput();
+                                return true;
+                            }))
+                            {
+                                if(refusal!=null) CopyNotice(refusal); else BusyInput();
+                            }
                             break;
                         case Kind.Text:
                             string text = new UTF8Encoding(false, true).GetString(p.Data);
@@ -793,7 +838,7 @@ namespace DirectDesk
             catch (Exception e) { if (!ended && !(e is IOException)) TryError(e.Message); }
             finally
             {
-                ended = true; if(sharedCopy!=null) sharedCopy.Cancel(this); client.Close();
+                ended = true; sharedCopy.Disconnect(this); client.Close();
                 try { ReleaseInput(); }
                 finally { credit.Set(); finished.Set(); }
             }
@@ -803,7 +848,7 @@ namespace DirectDesk
         private bool pointerWarningVisible;
         private void PointerRestricted(PointerAction action)
         {
-            if (action!=PointerAction.Move && sharedCopy!=null) sharedCopy.Cancel(this);
+            if (action!=PointerAction.Move) sharedCopy.CancelPointer(this);
             copyIntent=0;
             int now=Environment.TickCount;
             if(lastPointerNotice.HasValue && unchecked((uint)(now-lastPointerNotice.Value))<5000) return;
@@ -820,7 +865,7 @@ namespace DirectDesk
         }
         private void ReleaseInput()
         {
-            copyIntent=controlKeys=0;
+            copyIntent=controlKeys=shiftKeys=0;
             if(input!=null) memberInput.Release(input.Release);
         }
     }
@@ -840,6 +885,7 @@ namespace DirectDesk
         private readonly Stopwatch clock = Stopwatch.StartNew();
         internal bool CanClipboard;
         internal volatile bool AutomaticCopy;
+        internal volatile int ClipboardScope=-1; // Unknown on older hosts. 0 = solo, 1 = multiple controllers.
         internal Action<int,string> CopiedTextReceived;
         internal volatile bool ClipboardFilesReady;
         internal Action<ClipboardFileOffer> CopiedFilesReceived;
@@ -1126,6 +1172,11 @@ namespace DirectDesk
                         SeparateCursor=false;
                         if (MonitorChanged != null) MonitorChanged(p.Data[0]);
                     }
+                    else if(p.Type==Kind.ClipboardScope)
+                    {
+                        Packet.Check(CanControl && CanClipboard && p.Data.Length==1 && p.Data[0]<=1);
+                        ClipboardScope=p.Data[0];
+                    }
                     else if(p.Type==Kind.ClipboardCopyReady)
                     {
                         Packet.Check(CanControl && CanClipboard && CopiedTextReceived!=null && p.Data.Length==0); AutomaticCopy=true;
@@ -1194,6 +1245,7 @@ namespace DirectDesk
                 wire.Send(Kind.Ping, BitConverter.GetBytes(DesktopFormat.FeatureProbe));
                 if(sessionMode==SessionMode.Desktop || sessionMode==SessionMode.Watch) wire.Send(Kind.Ping,BitConverter.GetBytes(HostSession.RosterProbe));
                 if(CanControl && CanClipboard && CopiedTextReceived!=null) wire.Send(Kind.Ping,BitConverter.GetBytes(RemoteTextCopy.Probe));
+                if(CanControl && CanClipboard) wire.Send(Kind.Ping,BitConverter.GetBytes(RemoteTextCopy.ScopeProbe));
                 if(CanControl && CanClipboard && CanFiles && CopiedFilesReceived!=null) wire.Send(Kind.Ping,BitConverter.GetBytes(ClipboardFileOffer.Probe));
                 if(CursorChanged!=null && sessionMode!=SessionMode.Files && sessionMode!=SessionMode.Wall) wire.Send(Kind.Ping,BitConverter.GetBytes(CursorState.Probe));
                 if (CanFiles) wire.Send(Kind.Ping, BitConverter.GetBytes(SessionFilePermission.CapabilityProbe));

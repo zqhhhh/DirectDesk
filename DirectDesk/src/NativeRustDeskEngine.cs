@@ -64,7 +64,17 @@ namespace DirectDesk
         }
     }
 
-    internal sealed class NativeRustDeskEngine : IDisposable
+    internal interface INativeViewerChannel : IDisposable
+    {
+        event Action<string,IDictionary<string,object>> Message;
+        event Action<NativeRustDeskFrame> Frame;
+        event Action<string> Closed;
+        void Send(string command,params object[] fields);
+        bool SendPointerMove(int x,int y);
+        void CloseGracefully();
+    }
+
+    internal sealed class NativeRustDeskEngine : INativeViewerChannel
     {
         private const int FrameLimit=64*1024*1024, ControlLimit=64*1024;
         private static readonly Encoding Utf8=new UTF8Encoding(false,true);
@@ -75,9 +85,9 @@ namespace DirectDesk
         private readonly TaskCompletionSource<bool> finished=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly string mode;
         private int started, stopped, closed, closing, hello;
-        internal event Action<string,IDictionary<string,object>> Message;
-        internal event Action<NativeRustDeskFrame> Frame;
-        internal event Action<string> Closed;
+        public event Action<string,IDictionary<string,object>> Message;
+        public event Action<NativeRustDeskFrame> Frame;
+        public event Action<string> Closed;
         internal Task Completion { get { return finished.Task; } }
 
         internal static bool IsBundled
@@ -144,7 +154,7 @@ namespace DirectDesk
             },TaskScheduler.Default);
         }
 
-        internal void Send(string command,params object[] fields)
+        public void Send(string command,params object[] fields)
         {
             if(Volatile.Read(ref stopped)!=0) return;
             var values=new Dictionary<string,object> {{"command",command}};
@@ -155,7 +165,7 @@ namespace DirectDesk
                 Finish("跨网引擎指令队列已满。请重新连接。");
         }
 
-        internal bool SendPointerMove(int x,int y)
+        public bool SendPointerMove(int x,int y)
         {
             return Volatile.Read(ref stopped)==0 && pending.TryMove(x,y);
         }
@@ -257,7 +267,7 @@ namespace DirectDesk
             var handler=Closed; if(handler!=null) handler(reason);
         }
 
-        internal void CloseGracefully()
+        public void CloseGracefully()
         {
             if(Volatile.Read(ref stopped)!=0 || Interlocked.Exchange(ref closing,1)!=0) return;
             Send("close");

@@ -61,8 +61,10 @@ namespace DirectDesk
                     group.held[id]=this; return Result.Applied;
                 }
             }
+            internal bool TryKey(byte vk,bool down,bool extended,Func<bool> send)
+            { return Press(vk | (extended ? 256 : 0),down,send)==Result.Applied; }
             internal bool Key(byte vk,bool down,bool extended,Action send)
-            { return Press(vk | (extended ? 256 : 0),down,()=>{send(); return true;})==Result.Applied; }
+            { return TryKey(vk,down,extended,()=>{send(); return true;}); }
 
             internal Result Pointer(PointerAction action,Func<bool> send)
             {

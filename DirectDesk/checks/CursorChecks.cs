@@ -59,6 +59,15 @@ namespace DirectDesk
                     cleanScreen.Apply(clean.Next(2+i,true),true);
                     Require(Pixel(cleanScreen,prior+2,76)[0]<85 && Pixel(cleanScreen,windowX+55,76)[0]>100,"dragged window left old pixels");
                 }
+                foreach(byte role in new byte[]{CursorState.Hidden,CursorState.InFrame,1,2,12})
+                {
+                    var sample=new CursorState { Role=role };
+                    Require(ViewerCursor.HoverPointer(sample,true,false)==System.Windows.Input.Cursors.Arrow &&
+                        ViewerCursor.HoverPointer(sample,false,false)==System.Windows.Input.Cursors.Arrow,
+                        "hover over another member or initial frame lost the local pointer");
+                    Require(ViewerCursor.HoverPointer(sample,true,true)!=System.Windows.Input.Cursors.None,"hidden pointer after hover");
+                }
+                Require(ViewerCursor.HoverPointer(new CursorState { Role=2 },true,true)==System.Windows.Input.Cursors.IBeam,"text cursor missing");
                 Require(StockCursor.Get(1)!=null && StockCursor.Role(StockCursor.Get(1).Handle)==1,"Windows stock cursor detection");
                 using(var overlay=new ViewerCursor(cleanScreen))
                 {

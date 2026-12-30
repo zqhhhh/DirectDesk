@@ -39,6 +39,12 @@ namespace DirectDesk
             string text=data.GetData(DataFormats.UnicodeText,true) as string ?? data.GetData(DataFormats.Text,true) as string;
             return !string.IsNullOrEmpty(text) && Encoding.UTF8.GetByteCount(text)<=Packet.TextMax ? text : null;
         }
+        internal static string TransferableText()
+        {
+            var text=TextForTransfer(Clipboard.GetDataObject());
+            if(text==null) throw new InvalidOperationException("没有可传输的纯文本。已排除私密内容、文件和大于 256 KiB 的文本。");
+            return text;
+        }
         internal static CopiedContent ReadSelection(IDataObject data,bool files)
         {
             if(data==null || data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing",false)) return null;
@@ -57,76 +63,167 @@ namespace DirectDesk
         { return string.IsNullOrEmpty(text) ? null : new CopiedContent { Text=text }; }
     }
 
-    // Arm only for input from an authorized controller. A second controller's input invalidates the first one's outstanding read.
+    // One Windows clipboard, one outstanding gesture. A result is bound to a session and an
+    // intent ID, never to whichever member happened to be the last one to send input.
     internal sealed class RemoteTextCopy
     {
-        internal const long Probe=long.MinValue+4;
+        internal const long Probe=long.MinValue+4, ScopeProbe=long.MinValue+7;
+        private const uint Lifetime=3500;
         private sealed class Request
         {
-            internal int Id,Start,Generation;
-            internal uint InitialClipboard;
+            internal object Device;
+            internal int Id,Start;
+            internal bool Key,Notified;
+            internal uint InitialClipboard,Snapshot;
             internal Action<int,string> Send;
             internal Action<int,string[]> SendFiles;
+            internal Action<string> Notice;
         }
         private readonly Func<bool,CopiedContent> read;
         private readonly Func<uint> clipboardSequence;
         private readonly object gate=new object();
-        private Request pending,ready;
-        private object owner;
-        private int generation;
-        private bool reading;
+        private Request pending;
+        private object lastWriter;
+        private uint lastSequence;
+        private int scope;
+        internal RemoteTextCopy() { } // Legacy manual exchange only, no clipboard listener.
         internal RemoteTextCopy(Func<string> reader) : this(files=>CopiedContent.FromText(reader())) { }
         internal RemoteTextCopy(Func<bool,CopiedContent> reader,Func<uint> sequence=null) { read=reader; clipboardSequence=sequence; }
-        internal void Input(object device,int id=0,Action<int,string> send=null,Action<int,string[]> sendFiles=null)
+        internal int Scope { get { lock(gate) return scope; } }
+        internal bool Shared { get { return (Scope&1)!=0; } }
+        internal void SetShared(bool value)
         {
             lock(gate)
             {
-                if(owner!=device) { generation++; pending=ready=null; owner=device; }
-                if(id>0)
-                {
-                    ready=null;
-                    pending=new Request {Id=id,Start=Environment.TickCount,Generation=++generation,Send=send,SendFiles=sendFiles,
-                        InitialClipboard=clipboardSequence==null ? 0 : clipboardSequence()};
-                }
+                if(((scope&1)!=0)==value) return;
+                scope++;
+                if(pending!=null && !pending.Key) pending=null;
             }
+        }
+        private uint Sequence() { return clipboardSequence==null ? 0 : clipboardSequence(); }
+        private static bool Expired(Request item)
+        { return unchecked((uint)(Environment.TickCount-item.Start))>Lifetime; }
+        internal bool Input(object device,int id,Action<int,string> send,Action<int,string[]> sendFiles=null,
+            bool key=true,Action<string> notice=null)
+        {
+            lock(gate)
+            {
+                bool shared=(scope&1)!=0;
+                // A click has no reliable copy identity when multiple controllers share the desktop.
+                if(!key && (shared || id<=0)) return true;
+                if(pending!=null && !Expired(pending) && pending.Key)
+                {
+                    if(!key) return true;
+                    if(pending.Device==null || (shared && pending.Device!=device)) return false;
+                    if(id<=0 && pending.Device==device) return true; // held Ctrl+C, no second intent
+                }
+                if(read==null || (id<=0 && !shared)) { pending=null; return true; }
+                var item=new Request { Device=device,Id=id,Key=key,Start=Environment.TickCount,Send=send,
+                    SendFiles=sendFiles,Notice=notice,InitialClipboard=Sequence() };
+                pending=item;
+                if(key && id>0 && notice!=null) ExpireLater(item);
+                return true;
+            }
+        }
+        private async void ExpireLater(Request item)
+        {
+            await Task.Delay((int)Lifetime+1).ConfigureAwait(false);
+            lock(gate)
+            {
+                if(pending!=item || item.Notified) return;
+                pending=null;
+            }
+            Feedback(item,"还没收到复制内容，请选中远端文字或文件后再按 Ctrl+C。");
+        }
+        private static void Feedback(Request item,string message)
+        {
+            if(!item.Key || item.Notice==null) return;
+            try { item.Notice(message); } catch(Exception) { /* The member may have disconnected. */ }
+        }
+        internal bool CanPaste(object device)
+        {
+            lock(gate)
+            {
+                if((scope&1)==0 || read==null) return true;
+                if(pending!=null && !Expired(pending))
+                    return pending.Device==device && pending.Notified && Sequence()==pending.Snapshot;
+                return lastWriter==device && lastSequence==Sequence();
+            }
+        }
+        internal void Disconnect(object device)
+        {
+            lock(gate)
+            {
+                if(lastWriter==device) lastWriter=null;
+                if(pending==null || pending.Device!=device) return;
+                // An already-injected key can finish after the socket closes. Keep only a
+                // short-lived discard marker. No credentials, callback or clipboard data.
+                pending=pending.Key && !pending.Notified && !Expired(pending)
+                    ? new Request { Key=true,Start=pending.Start,InitialClipboard=pending.InitialClipboard }
+                    : null;
+            }
+        }
+        internal void CancelPointer(object device)
+        {
+            lock(gate) if(pending!=null && pending.Device==device && !pending.Key) pending=null;
         }
         internal void Cancel(object device=null)
         {
-            lock(gate) if(device==null || owner==device) { generation++; owner=null; pending=ready=null; }
+            lock(gate)
+            {
+                if(device==null || (pending!=null && pending.Device==device)) pending=null;
+                if(device==null || lastWriter==device) lastWriter=null;
+            }
         }
         internal void Changed(int messageTime)
         {
+            Request item;
             lock(gate)
             {
-                if(pending==null) return;
-                int age=unchecked(messageTime-pending.Start);
-                if(age<0) return;
-                if(age>3500) { pending=null; return; }
-                if(clipboardSequence!=null && pending.InitialClipboard==clipboardSequence()) return;
-                ready=pending;
-                if(reading) return;
-                reading=true;
+                item=pending;
+                if(item==null || item.Notified) return;
+                int age=unchecked(messageTime-item.Start);
+                if(age<0 || age>Lifetime) return;
+                uint sequence=Sequence();
+                if(clipboardSequence!=null && (sequence==0 || sequence==item.InitialClipboard)) return;
+                if(item.Id==0)
+                {
+                    // A disconnected requester or an input-only member has no return channel.
+                    lastWriter=item.Device; lastSequence=sequence; pending=null; return;
+                }
+                item.Snapshot=sequence; item.Notified=true;
             }
-            Task.Run((Func<Task>)ReadChanges);
+            Task.Run(()=>ReadChange(item));
         }
         private bool Current(Request item)
-        { lock(gate) return item.Generation==generation && unchecked((uint)(Environment.TickCount-item.Start))<=4500; }
-        private async Task ReadChanges()
+        { return pending==item && !Expired(item) && item.Snapshot==Sequence(); }
+        private async Task ReadChange(Request item)
         {
-            while(true)
+            CopiedContent content=null;
+            try
             {
-                Request item;
-                lock(gate) { item=ready; ready=null; if(item==null) { reading=false; return; } }
-                try
-                {
-                    var content=await Ui.WithClipboardRetry(()=>Current(item) ? read(item.SendFiles!=null) : null);
-                    if(content==null || !Current(item)) continue;
-                    lock(gate) { if(pending==item) pending=null; if(ready==item) ready=null; }
-                    if(content.Files!=null && item.SendFiles!=null) item.SendFiles(item.Id,content.Files);
-                    else if(!string.IsNullOrEmpty(content.Text) && Encoding.UTF8.GetByteCount(content.Text)<=Packet.TextMax) item.Send(item.Id,content.Text);
-                }
-                catch(Exception) { /* A busy clipboard, a locked desktop or a disconnected peer must not interrupt screen input. */ }
+                content=await Ui.WithClipboardRetry(()=>{
+                    lock(gate) if(!Current(item)) return null;
+                    // Delayed rendering can block the UI thread. Never hold gate while dispatching.
+                    return read(item.SendFiles!=null);
+                }).ConfigureAwait(false);
             }
+            catch(Exception) { /* A locked desktop or busy clipboard must not interrupt input. */ }
+            lock(gate)
+            {
+                if(pending!=item) return;
+                if(!Current(item)) content=null;
+                pending=null;
+                if(content!=null) { lastWriter=item.Device; lastSequence=item.Snapshot; }
+            }
+            try
+            {
+                if(content==null) Feedback(item,"内容已变化、不可共享或格式不支持，请重新复制文字或文件。");
+                else if(content.Files!=null && item.SendFiles!=null) item.SendFiles(item.Id,content.Files);
+                else if(!string.IsNullOrEmpty(content.Text) && Encoding.UTF8.GetByteCount(content.Text)<=Packet.TextMax)
+                    item.Send(item.Id,content.Text);
+            }
+            catch(Exception) { /* The session may have closed during a delayed clipboard read. */ }
         }
         internal static bool CopyKey(int vk,bool ctrl) { return ctrl && (vk==0x43 || vk==0x58 || vk==0x2D); }
     }
@@ -139,6 +236,7 @@ namespace DirectDesk
         private readonly Func<uint> sequence;
         private readonly Action<string> write;
         private int next;
+        internal Action<string> Skipped;
         internal LocalTextCopy(Func<uint> getSequence,Action<string> writeText) { sequence=getSequence; write=writeText; }
         internal int Begin(bool files=false)
         {
@@ -160,7 +258,15 @@ namespace DirectDesk
             var item=requests.Find(r=>r.Id==id && (!files || r.Files));
             if(item==null) return false;
             return await Ui.WithClipboardRetry(()=>{
-                if(!allowed() || !requests.Contains(item) || unchecked((uint)(Environment.TickCount-item.Time))>12000 || item.LocalSequence!=sequence()) return false;
+                if(!allowed() || !requests.Contains(item)) return false;
+                if(unchecked((uint)(Environment.TickCount-item.Time))>12000 || item.LocalSequence!=sequence())
+                {
+                    requests.RemoveAll(r=>r.Id<=id);
+                    if(Skipped!=null) Skipped(item.LocalSequence!=sequence()
+                        ? "本机剪贴板已有更新，已保留本机内容。如需远端内容，请重新复制。"
+                        : "远端复制响应超时，请重新复制。");
+                    return false;
+                }
                 publish(); uint applied=sequence();
                 foreach(var other in requests.Where(r=>r.Id>id && r.LocalSequence==item.LocalSequence)) other.LocalSequence=applied;
                 requests.RemoveAll(r=>r.Id<=id); return true;

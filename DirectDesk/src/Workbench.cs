@@ -374,10 +374,14 @@ namespace DirectDesk
         }
         private void HomeMode(SessionMode mode)
         {
+            Page(0); SelectHomeMode(mode); T<TextBox>("Invite").Focus();
+        }
+        private void SelectHomeMode(SessionMode mode)
+        {
             ResetMirror();
-            Page(0); string name = mode == SessionMode.Files ? "ModeFiles" : mode == SessionMode.Watch ? "ModeWatch" :
+            string name = mode == SessionMode.Files ? "ModeFiles" : mode == SessionMode.Watch ? "ModeWatch" :
                 mode == SessionMode.Collaborate ? "ModeCollab" : "ModeDesktop";
-            T<RadioButton>(name).IsChecked = true; T<TextBox>("Invite").Focus();
+            T<RadioButton>(name).IsChecked = true;
         }
         private void ResetMirror() { mirrorNext = false; T<Button>("Connect").Content = "连接  →"; }
         private void UpdateModeHelp()
@@ -411,7 +415,16 @@ namespace DirectDesk
             T<Button>("RustRetryRelay").IsEnabled = !launchingRust;
             var requestFiles = T<CheckBox>("TeamFileRequest");
             requestFiles.Visibility = T<CheckBox>("TeamClipRequest").Visibility = mode == SessionMode.Collaborate && !numeric ? Visibility.Visible : Visibility.Collapsed;
-            T<ComboBox>("ConnectQuality").IsEnabled = T<ComboBox>("ConnectFps").IsEnabled = mode != SessionMode.Files && !numeric;
+            var quality=T<ComboBox>("ConnectQuality");
+            bool native=numeric && NativeRustDeskEngine.IsBundled;
+            // The cross-network encoder uses quality levels, not the LAN pixel-size presets.
+            System.Collections.IEnumerable choices=native ? (System.Collections.IEnumerable)Quality.NetworkNames : Quality.All;
+            if(quality.ItemsSource!=choices)
+            {
+                int selection=quality.SelectedIndex;
+                quality.ItemsSource=choices; quality.SelectedIndex=Math.Max(0,selection);
+            }
+            quality.IsEnabled=T<ComboBox>("ConnectFps").IsEnabled=numeric ? native && supported : Quality.AdjustableIn(mode);
         }
         private SessionMode SelectedMode()
         {

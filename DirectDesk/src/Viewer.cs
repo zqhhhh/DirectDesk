@@ -118,6 +118,7 @@ namespace DirectDesk
         {
             session = connection; invite = link; reconnect = onReconnect;
             localCopy=localClipboard ?? new LocalTextCopy(DesktopClipboardListener.GetClipboardSequenceNumber,WorkbenchDialogs.CopyPrivate);
+            localCopy.Skipped=Say;
             publishFiles=filePublisher ?? ShellFileClipboard.Publish;
             revokeFiles=fileRevoker ?? ShellFileClipboard.Revoke;
             Ui.StyleWindow(this); Title = session.HostName + " · 直连桌面"; FontSize = 13;
@@ -143,16 +144,31 @@ namespace DirectDesk
             zoom.MinWidth = 124; zoom.ToolTip = "画面显示比例"; zoom.Margin = new Thickness(0,1,6,1); first.Children.Add(zoom);
             BuildDisplayUi(first);
             control.IsEnabled = session.CanControl; control.IsChecked = session.CanControl;
+            if(session.CanControl) control.ToolTip="移入画面即可移动鼠标。点击画面后，键盘才会发送到远端。";
             if (!session.CanControl) control.Content = "仅观看";
             first.Children.Add(control); BuildKeyboardMenu(first); BuildAudioUi(first,bar); first.Children.Add(tools); first.Children.Add(fullscreen); first.Children.Add(again);
             again.Visibility = Visibility.Collapsed; again.Click += (s,e) => { Close(); reconnect(); };
             first.Children.Add(end); end.Click += (s,e) => Close();
             fullscreen.Click += (s,e) => ToggleFullscreen();
-            if (session.CanClipboard)
+            if (session.CanControl && session.CanClipboard)
             {
-                Add("本机文本 → 远端", SendClipboard);
-                Add("远端文本 → 本机", () => { manualCopy=localCopy.Begin(); session.Queue(Kind.ClipGet,new byte[0]); Say("正在读取远端文本 …"); })
-                    .ToolTip="从远端取回纯文本。复制文件时，在远端选中文件按 Ctrl+C，再回本机桌面或文件夹按 Ctrl+V。";
+                var selection=Add("复制远端所选到本机    Ctrl+C",CopyRemoteSelection);
+                selection.ToolTip="选中远端文字或文件后使用。多人控制时，只回传到发起复制的电脑。";
+                var put=Add("本机文本 → 远端剪贴板",SendClipboard);
+                var get=Add("远端剪贴板文本 → 本机",()=>{
+                    if(SharedClipboard) { CopyRemoteSelection(); return; }
+                    manualCopy=localCopy.Begin(); session.Queue(Kind.ClipGet,new byte[0]); Say("正在读取远端文本 …");
+                });
+                get.ToolTip="仅单人控制时可读取远端剪贴板的普通文本。";
+                var send=Add("将本机文字输入远端…",PreviewLocalText);
+                send.ToolTip="先预览再输入到远端光标处，不覆盖其他成员的剪贴板。";
+                actions.Opened+=(s,e)=>{
+                    selection.Visibility=session.AutomaticCopy ? Visibility.Visible : Visibility.Collapsed;
+                    selection.IsEnabled=InputAllowed;
+                    get.Visibility=put.Visibility=SharedClipboard ? Visibility.Collapsed : Visibility.Visible;
+                    send.Visibility=SharedClipboard ? Visibility.Visible : Visibility.Collapsed;
+                    send.IsEnabled=InputAllowed;
+                };
             }
             if (session.CanControl)
             {
@@ -282,6 +298,9 @@ namespace DirectDesk
             const string cadenceHint="实际帧率按收到的画面更新计算。静止时按需传输。";
             stats.ToolTip=cadenceHint;
             if (participants != null && participants.Length > 1) { stats.Text += "    ·    在线 " + participants.Length + " 人"; stats.ToolTip=cadenceHint+"\n"+string.Join("\n",participants); }
+            if(SharedClipboard) stats.Text+=session.ClipboardScope<0 ? "    ·    建议更新共享端以区分复制" :
+                !session.AutomaticCopy ? "    ·    自动复制不可用" :
+                control.IsChecked==true ? "    ·    Ctrl+C 仅回传本机" : "    ·    键鼠操作已暂停";
             UpdateDetails();
         }
         private void UpdateDetails()
@@ -293,6 +312,7 @@ namespace DirectDesk
                 Environment.MachineName, invite.Address, invite.Port, session.Paired ? "已信任设备" : "本次授权");
             var participants = session.Participants;
             if (participants != null && participants.Length > 1) details.Text += "\n在线成员  " + string.Join("、",participants) + "  ·  共用远端桌面焦点";
+            if(SharedClipboard && session.ClipboardScope==1 && session.AutomaticCopy) details.Text+="\n多人复制  选中远端文字或文件后按 Ctrl+C，回本机按 Ctrl+V。右键复制不会自动回传。";
             if(session.CanControl) details.Text+="\n文件剪贴板  "+(session.ClipboardFilesReady && session.CanFiles ? "可从远端复制文件到本机" : "本次连接未启用");
         }
         private void ApplyZoom()
@@ -334,6 +354,21 @@ namespace DirectDesk
             footer.Background=full ? Ui.Brush("PanelBrush") : null;
             footer.IsHitTestVisible=!full; UpdateFooter();
             fullscreen.Content=full ? "退出全屏 F11" : "全屏 F11"; surface.Focus(); Post(RefreshKeyboardCapture);
+        }
+        private bool SharedClipboard
+        {
+            get
+            {
+                var participants=session.Participants;
+                return session.CanClipboard && (session.ClipboardScope==1 ||
+                    (session.ClipboardScope<0 && participants!=null && participants.Length>1));
+            }
+        }
+        internal void CopyRemoteSelection()
+        {
+            if(!session.AutomaticCopy || !InputAllowed) { Say("请先开启键鼠操作和剪贴板共享。"); return; }
+            ReleaseAll(); keyboard.Explicit(new byte[]{0xA2,0x43});
+            Say("正在复制远端所选内容到本机…");
         }
         private void ArmRemoteCopy(bool files=false)
         {
@@ -391,20 +426,31 @@ namespace DirectDesk
         private async void SendClipboard()
         {
             try {
-                var text=await Ui.WithClipboardRetry(Ui.ReadClipboard);
+                var text=await Ui.WithClipboardRetry(DesktopClipboardListener.TransferableText);
+                if(SharedClipboard) { if(InputAllowed) TypeText(text); return; }
                 if(closing || !online) return;
                 session.Queue(Kind.ClipPut,Encoding.UTF8.GetBytes(text)); Say("正在发送本机文本 …");
             } catch(Exception e) { if(!closing && online) Say(Ui.Error(e)); }
         }
-        private void TypeText()
+        private async void PreviewLocalText()
         {
+            try {
+                var value=await Ui.WithClipboardRetry(DesktopClipboardListener.TransferableText);
+                if(InputAllowed) TypeText(value);
+            } catch(Exception ex) { if(!closing && online) Say(Ui.Error(ex)); }
+        }
+        private void TypeText() { TypeText(""); }
+        private void TypeText(string initial)
+        {
+            if(initial.Length>2048) { Say("本次最多输入 2048 个字符，请分段发送或使用文件收发。"); return; }
             if (!InputAllowed) { Say("请先勾选「操作键鼠」并等待远端画面。"); return; }
             var dialog = new Window { Owner = this, Title = "输入到远端当前光标处", SizeToContent = SizeToContent.Height,
                 Width = 410, WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize };
             Ui.StyleWindow(dialog);
             var panel = new StackPanel { Margin = new Thickness(16) }; dialog.Content = panel;
-            var text = new TextBox { MaxLength = 2048, Height = 105, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var text = new TextBox { Text=initial, MaxLength = 2048, Height = 105, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
             var ok = Ui.Button("发送文字"); ok.HorizontalAlignment = HorizontalAlignment.Right;
+            panel.Children.Add(new TextBlock { Text="发送到远端当前输入位置。换行会按下回车，请先确认焦点和内容。", TextWrapping=TextWrapping.Wrap, Foreground=Ui.Brush("MutedBrush"), Margin=new Thickness(0,0,0,9) });
             panel.Children.Add(text); panel.Children.Add(ok); ok.Click += (s,e) => dialog.DialogResult = true;
             dialog.Loaded += (s,e) => text.Focus();
             if (dialog.ShowDialog() == true && InputAllowed && text.Text.Length > 0) { session.Queue(Kind.Text,Encoding.UTF8.GetBytes(text.Text)); surface.Focus(); }
@@ -430,11 +476,10 @@ namespace DirectDesk
                 MapDisplayPoint(canvas,Mouse.GetPosition(canvas),canvas.IsMouseCaptured,out x,out y);
             bool visible=ready && cursorState.Separate && cursorState.Role!=CursorState.Hidden;
             bool local=visible && over && InputAllowed && ViewerCursor.PreferLocal(cursorState,lastPointer,x,y);
-            var stock=local ? StockCursor.Get(cursorState.Role) : null;
-            Cursor pointer=!over ? null : local ? (stock==null ? Cursors.Arrow : stock.Pointer) : Cursors.None;
+            Cursor pointer=over ? ViewerCursor.HoverPointer(cursorState,InputAllowed,local) : null;
             surface.Cursor=canvas==surface ? pointer : null;
             if(secondDisplaySurface!=null) secondDisplaySurface.Cursor=canvas==secondDisplaySurface ? pointer : null;
-            pointerLayer.Set(cursorState,visible && !local,secondDisplayWindow!=null || fill);
+            if(!pointerLayer.Set(cursorState,visible && !local,secondDisplayWindow!=null || fill)) return;
             if(secondDisplayWindow!=null) { firstSlice.InvalidateVisual(); secondSlice.InvalidateVisual(); }
             else if(fittedOverview!=null && surface.Child==fittedOverview) fittedOverview.InvalidateVisual();
         }
@@ -454,7 +499,7 @@ namespace DirectDesk
         {
             if (!InputAllowed || frames.Bitmap == null) return false;
             var window = Window.GetWindow(canvas);
-            if (window == null || !window.IsActive) return false;
+            if (window == null || !window.IsEnabled || (!window.IsActive && action!=PointerAction.Move)) return false;
             ushort x,y;
             if (!MapDisplayPoint(canvas,p,canvas.IsMouseCaptured,out x,out y)) return false;
             ForwardPointer(action,x,y,wheel); return true;
@@ -462,7 +507,7 @@ namespace DirectDesk
         internal void ForwardPointer(PointerAction action,ushort x,ushort y,int wheel)
         {
             if(!InputAllowed) return;
-            if(action==PointerAction.LeftDown || action==PointerAction.LeftUp) ArmRemoteCopy();
+            if((action==PointerAction.LeftDown || action==PointerAction.LeftUp) && !SharedClipboard) ArmRemoteCopy();
             lastPointer=session.SendPointer(action,x,y,wheel);
         }
         private void ReleaseAll()
@@ -480,7 +525,10 @@ namespace DirectDesk
         }
         private void WireDisplayCanvas(Border canvas)
         {
-            canvas.PreviewMouseMove += (s,e) => { Pointer(canvas,PointerAction.Move,e.GetPosition(canvas),0); RefreshCursor(); };
+            canvas.PreviewMouseMove += (s,e) => {
+                if (ViewerCursor.CanHover(canvas,e)) Pointer(canvas,PointerAction.Move,e.GetPosition(canvas),0);
+                RefreshCursor();
+            };
             canvas.MouseEnter += (s,e) => RefreshCursor();
             canvas.MouseLeave += (s,e) => RefreshCursor();
             canvas.SizeChanged += (s,e) => RefreshCursor();

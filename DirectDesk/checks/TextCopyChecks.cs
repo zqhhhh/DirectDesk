@@ -28,7 +28,11 @@ namespace DirectDesk
             uint version=2; string applied=null; var receipt=new LocalTextCopy(()=>version,t=>{applied=t;version++;});
             int early=receipt.Begin(),later=receipt.Begin();
             Require(receipt.Receive(early,"first",()=>true).Result && receipt.Receive(later,"second",()=>true).Result && applied=="second","successive copies did not preserve order");
-            int stale=receipt.Begin(); version++; Require(!receipt.Receive(stale,"stale",()=>true).Result && applied=="second","new local copy overwritten");
+            string skipped=null; receipt.Skipped=message=>skipped=message;
+            int stale=receipt.Begin(); version++; Require(!receipt.Receive(stale,"stale",()=>true).Result && applied=="second" &&
+                skipped!=null && skipped.Contains("保留本机"),"new local copy overwritten or missing feedback");
+            skipped=null;
+            Require(!receipt.Receive(stale,"duplicate",()=>true).Result && skipped==null,"duplicate reply produced stale notifications");
             int canceled=receipt.Begin(); receipt.Clear(); Require(!receipt.Receive(canceled,"closed",()=>true).Result,"closed viewer accepted clipboard data");
             using(var received=new ManualResetEventSlim())
             {
@@ -51,6 +55,41 @@ namespace DirectDesk
                 watch.Input(second,2,(id,s)=>{Interlocked.Increment(ref b);done.Set();}); watch.Changed(Environment.TickCount); resume.Set();
                 Require(done.Wait(3000) && a==0 && b==1,"collaboration clipboard delivered to the wrong controller");
                 watch.Cancel(); watch.Changed(Environment.TickCount);
+            }
+        }
+        private static void DelayedClipboardCheck()
+        {
+            object a=new object(),b=new object(); int reads=0,calls=0,ignored=0;
+            uint version=10;
+            using(var started=new ManualResetEventSlim())
+            using(var resume=new ManualResetEventSlim())
+            {
+                var copy=new RemoteTextCopy(files=>{
+                    Interlocked.Increment(ref reads); started.Set(); resume.Wait(3000);
+                    return CopiedContent.FromText("should not escape");
+                },()=>Volatile.Read(ref version));
+                Action<int,string> deliver=(id,text)=>Interlocked.Increment(ref calls);
+                copy.Input(a,1,deliver,null,false);
+                copy.SetShared(true);
+                version++; copy.Changed(Environment.TickCount);
+                Require(!started.Wait(80) && reads==0,"a click armed before collaboration forwarded a later clipboard");
+                Require(copy.Input(a,2,deliver),"initial keyboard gesture was busy");
+                copy.Disconnect(a); copy.SetShared(false);
+                Require(!copy.Input(b,1,deliver),"another connection inherited an unfinished copy after disconnect");
+                version++; copy.Changed(Environment.TickCount);
+                Require(!started.Wait(80) && reads==0 && calls==0,"abandoned clipboard was read or forwarded");
+                copy.SetShared(true);
+                Require(copy.Input(a,0,null),"input-only gesture");
+                version++; copy.Changed(Environment.TickCount);
+                Require(copy.CanPaste(a) && !copy.CanPaste(b) && reads==0,"input-only clipboard was read or paste ownership changed");
+                Require(copy.Input(b,2,deliver,null,true,msg=>Interlocked.Increment(ref ignored)),"discard marker blocked a fresh gesture");
+                copy.Input(b,0,null);
+                version++; copy.Changed(Environment.TickCount);
+                Require(started.Wait(2500),"repeat key canceled a real copy");
+                version++; copy.Changed(Environment.TickCount);
+                resume.Set(); Until(()=>Volatile.Read(ref ignored)>0,"stale clipboard was not rejected");
+                Require(calls==0 && reads==1 && !copy.CanPaste(b),"read completed against another clipboard sequence");
+                copy.Cancel();
             }
         }
         [DllImport("user32.dll",SetLastError=true)] private static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr wparam,IntPtr lparam);

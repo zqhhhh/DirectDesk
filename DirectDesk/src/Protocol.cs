@@ -154,7 +154,7 @@ namespace DirectDesk
         DeviceChallenge, DeviceSignature, ConnectionInfo, PairStart, PairChallenge, PairProof, PairToken, Participants, FrameRate, FilesStopped,
         CursorState, TrackedPointer, QuickPairStart, PasswordParameters, PasswordProof, PasswordAccepted,
         ClipboardCopyReady, ClipboardCopyIntent, ClipboardCopyResult, ClipboardFilesReady, ClipboardFileOffer, ClipboardFileDownload,
-        AudioHello, AudioReady, AudioPcm, AudioAck, AudioStopped, AudioPolicy
+        AudioHello, AudioReady, AudioPcm, AudioAck, AudioStopped, AudioPolicy, ClipboardScope
     }
     internal static class DesktopFormat
     {
@@ -243,6 +243,7 @@ namespace DirectDesk
             new Quality("流畅 · 1280", 1280, 60, 64, 6), new Quality("均衡 · 1920", 1920, 30, 81, 3),
             new Quality("局域网高清 · 最高 4K", 4096, 60, 91, 3)
         };
+        internal static readonly string[] NetworkNames = { "流畅", "均衡", "清晰" };
         internal static readonly int[] FrameRates = { 30, 60 };
         internal static int ValidFrameRate(int fps) { Packet.Check(fps == 30 || fps == 60); return fps; }
         internal static bool AdjustableIn(SessionMode mode)

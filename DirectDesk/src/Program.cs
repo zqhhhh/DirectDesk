@@ -23,8 +23,8 @@ using Forms = System.Windows.Forms;
 [assembly: AssemblyDescription("个人 Windows 远程桌面与文件收发")]
 [assembly: AssemblyProduct("DirectDesk")]
 #if DIRECTDESK_NATIVE_ENGINE
-[assembly: AssemblyVersion("1.12.4.0")]
-[assembly: AssemblyFileVersion("1.12.4.0")]
+[assembly: AssemblyVersion("1.12.5.0")]
+[assembly: AssemblyFileVersion("1.12.5.0")]
 #else
 [assembly: AssemblyVersion("1.11.8.0")]
 [assembly: AssemblyFileVersion("1.11.8.0")]
@@ -384,7 +384,8 @@ namespace DirectDesk
                 if(T<CheckBox>("TeamFileRequest").IsChecked==true) team|=ShareAccess.Files;
                 if(T<CheckBox>("TeamClipRequest").IsChecked==true) team|=ShareAccess.Clipboard;
             }
-            byte[] expectedPin=fromHistory!=null ? fromHistory.Bookmark.Fingerprint : retryPin;
+            var bookmark=fromHistory==null ? null : fromHistory.Bookmark;
+            byte[] expectedPin=bookmark!=null ? bookmark.Fingerprint : retryPin;
             T<Button>("Connect").IsEnabled = T<Button>("OpenSaved").IsEnabled = false;
             Feedback("正在连接 " + DirectEntryText(text,address) + " …");
             try
@@ -394,9 +395,12 @@ namespace DirectDesk
                     string password = quick==null ? startingPassword : quick.Code;
                     bool shortInvite=quick!=null || pastedShortInvite;
                     passwordBeforeAddress=false;
+                    if(bookmark!=null && fromHistory.WasPaired && quick==null && retryMode==null && string.IsNullOrEmpty(password) &&
+                        bookmark.Address.Equals(address.Address) && bookmark.Port==address.Port)
+                        link=bookmark;
                     if(fromHistory==null && quick==null && expectedPin==null && retryMode==null && string.IsNullOrEmpty(password))
                     {
-                        var matches=recentConnections.List().Where(item=>item.Bookmark.Address.Equals(address.Address) && item.Bookmark.Port==address.Port).ToList();
+                        var matches=recentConnections.List().Where(item=>item.Bookmark!=null && item.Bookmark.Address.Equals(address.Address) && item.Bookmark.Port==address.Port).ToList();
                         if(matches.Count==1 && matches[0].WasPaired) link=matches[0].Bookmark;
                     }
                     if(link==null && string.IsNullOrEmpty(password)) throw new PasswordInputException("请输入对方当前的临时口令或自定义口令。");
@@ -503,7 +507,7 @@ namespace DirectDesk
             if (control && T<CheckBox>("AllowClipboard").IsChecked == true)
             {
                 options.ReadClipboard = () => Window.Dispatcher.Invoke(new Func<string>(() => {
-                    if (!Native.InteractiveDesktop()) throw new InvalidOperationException("远端已锁屏。"); return Ui.ReadClipboard();
+                    if (!Native.InteractiveDesktop()) throw new InvalidOperationException("远端已锁屏。"); return DesktopClipboardListener.TransferableText();
                 }));
                 options.WriteClipboard = s => Window.Dispatcher.Invoke(new Action(() => {
                     if (!Native.InteractiveDesktop()) throw new InvalidOperationException("远端已锁屏。");

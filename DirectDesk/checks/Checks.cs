@@ -45,6 +45,27 @@ namespace DirectDesk
             Directory.CreateDirectory(directory);
             try
             {
+                if(args.Contains("--interaction-only"))
+                {
+                    Test("recents and cross-network history",()=>RecentConnectionsStoreCheck(directory));
+                    Test("cursor feedback before activation, custom shapes and collaboration",CursorFramesCheck);
+                    var app=new Application { ShutdownMode=ShutdownMode.OnExplicitShutdown };
+                    Ui.InstallTheme();
+                    Test("native quality, relay limits, password visibility and authenticated history",()=>NativeViewerSettingsCheck(directory));
+                    Test("inactive dual-window hover and focus boundaries",()=>ViewerDisplaysUiCheck(directory));
+                    Test("recent picker, reauthentication and certificate continuity",()=>RecentConnectionsWindowCheck(directory));
+                    Test("single member and local clipboard guards",TextCopyGuardsCheck);
+                    Test("single controller text copy via keyboard and context menu",()=>TextCopyWindowCheck(directory));
+                    Test("delayed clipboard events, competing changes and disconnect",DelayedClipboardCheck);
+                    Test("independent clipboard gestures from two controllers",()=>MemberCopyCheck(directory));
+                    app.Shutdown(); return 0;
+                }
+                if(args.Contains("--member-copy-only"))
+                {
+                    Test("delayed clipboard events, competing changes and disconnect",DelayedClipboardCheck);
+                    Test("independent clipboard gestures from two controllers",()=>MemberCopyCheck(directory));
+                    return 0;
+                }
                 if(args.Length==2 && args[0]=="--pointer-window")
                 {
                     Test("installed mouse input in a dedicated blank Windows window",()=>NativePointerWindowCheck(directory,args[1]));
@@ -76,6 +97,11 @@ namespace DirectDesk
                 if(args.Length==1 && args[0]=="--keyboard-foreground")
                 {
                     Test("foreground Windows shortcuts and local keyboard release",()=>ViewerForegroundKeyboardCheck(directory)); return 0;
+                }
+                if(args.Length==2 && args[0]=="--interaction-windows")
+                {
+                    Environment.SetEnvironmentVariable("DIRECTDESK_TEST_INTERACTION_WINDOWS",Directory.CreateDirectory(args[1]).FullName);
+                    Test("recent picker and hover in an isolated Windows window station",()=>ShellClipboardIsolatedCheck(directory)); return 0;
                 }
                 if(args.Length==1 && args[0]=="--shell-clipboard-only")
                 {
@@ -156,6 +182,8 @@ namespace DirectDesk
                 Test("HTTPS update address, GitHub asset redirects and manifest limits",()=>InternetUpdateCheck(directory));
                 Test("exact GitHub authorization page and rejection of unsafe browser targets",GitHubAuthorizationUriCheck);
                 Test("clipboard change routing, private formats and newer local copies",TextCopyGuardsCheck);
+                Test("delayed clipboard events, competing changes and disconnect",DelayedClipboardCheck);
+                Test("independent clipboard gestures from two controllers",()=>MemberCopyCheck(directory));
                 Test("local selection handles, identities and authenticated clipboard downloads",()=>HostClipboardFileCheck(directory));
                 Test("temporary and saved custom modes across restarts, with a 1.6.0 password fixture",()=>PasswordModesAcrossStarts(directory));
                 Test("cursor deltas, moving windows and native overlay clipping",CursorFramesCheck);
@@ -573,6 +601,7 @@ namespace DirectDesk
                 Test("LAN recommendation and explicit adapter after address changes",() => NetworkPreferenceCheck(directory));
                 Test("homepage address picker, saved selection and read-only choices during sharing",() => HomeNetworkPickerCheck(directory));
                 Test("frame rate and quality preferences survive migration and restart", () => VideoPreferencesCheck(directory));
+                Test("all six native video choices, route changes and history",()=>NativeViewerSettingsCheck(directory));
                 Test("all six quality and frame rate combinations through the live WPF toolbar", () => SixFrameRates(directory));
                 Test("host approval, trust details and targeted live revocation from the device list", () => ApprovalUi(directory,controller));
                 Test("pixel-accurate zoom, scroll coordinates, connection info and remote shortcuts", () => OfficeWindowCheck(directory));
