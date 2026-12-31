@@ -182,6 +182,7 @@ namespace DirectDesk
                 Test("HTTPS update address, GitHub asset redirects and manifest limits",()=>InternetUpdateCheck(directory));
                 Test("exact GitHub authorization page and rejection of unsafe browser targets",GitHubAuthorizationUriCheck);
                 Test("clipboard change routing, private formats and newer local copies",TextCopyGuardsCheck);
+                Test("local paste permissions, invitation exclusion, origin and shortcut routing",PasteBoundaryCheck);
                 Test("delayed clipboard events, competing changes and disconnect",DelayedClipboardCheck);
                 Test("independent clipboard gestures from two controllers",()=>MemberCopyCheck(directory));
                 Test("local selection handles, identities and authenticated clipboard downloads",()=>HostClipboardFileCheck(directory));

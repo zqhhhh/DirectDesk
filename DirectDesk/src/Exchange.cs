@@ -61,6 +61,8 @@ namespace DirectDesk
         internal Func<string> ReadClipboard;
         internal RemoteTextCopy CopiedText;
         internal Action<string> WriteClipboard;
+        internal Func<string,uint> WritePaste;
+        internal Func<IntPtr> PasteTarget;
         internal Action<string> Activity;
         internal void Notify(string message) { var callback = Activity; if (callback != null) callback(message); }
     }

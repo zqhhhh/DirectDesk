@@ -60,12 +60,12 @@ namespace DirectDesk
         private void BuildKeyboardMenu(Panel bar)
         {
             keyboard = new ViewerKeyboard((k, down, ext) =>
-                session.Queue(Kind.Key, new[] { k, (byte)(down ? 1 : 0), (byte)(ext ? 1 : 0) }), ArmRemoteCopy);
+                session.Queue(Kind.Key, new[] { k, (byte)(down ? 1 : 0), (byte)(ext ? 1 : 0) }), files=>ArmRemoteCopy(files,true), RequestPaste);
             systemKeys = new ViewerSystemKeys(() => InputAllowed && keyboard.RemoteShortcuts && CanvasFocused(), keyboard.SystemKey);
             if (!session.CanControl) return;
             AutomationProperties.SetName(surface, "远端画面");
             AutomationProperties.SetName(shortcutTarget, "快捷键作用范围和远端组合键");
-            shortcutTarget.ToolTip = "点击画面后使用快捷键。Ctrl+Alt+Home 交回本机，F11 切换全屏。";
+            shortcutTarget.ToolTip = "点击画面后使用快捷键。允许交换剪贴板时，Ctrl+V 可粘贴本机文字。Ctrl+Alt+Home 交回本机，F11 切换全屏。";
             bar.Children.Add(shortcutTarget);
             keyboardMenu.Style = (Style)FindResource("ToolMenu");
             shortcutTarget.ContextMenu = keyboardMenu;
@@ -80,7 +80,20 @@ namespace DirectDesk
             UpdateKeyboardChoice();
             keyboardMenu.Items.Add(new Separator { Margin = new Thickness(6,3,6,3) });
             Shortcut("远端复制", "Ctrl+C", 0xA2, 0x43);
-            Shortcut("远端粘贴", "Ctrl+V", 0xA2, 0x56);
+            if(session.CanClipboard)
+            {
+                var paste=KeyboardItem("粘贴本机文字到远端",PasteLocalText);
+                paste.ToolTip="粘贴本机复制的普通文字。不会传送带私密标记的内容或连接邀请。";
+                FormatShortcut(paste,"粘贴本机文字到远端","Ctrl+V");
+                var remotePaste=KeyboardItem("仅粘贴远端已有内容",()=>{
+                    ClosePasteMenus();
+                    if(!InputAllowed) return;
+                    ReleaseAll(); keyboard.Explicit(new byte[]{0xA2,0x56});
+                });
+                remotePaste.ToolTip="不读取本机剪贴板，只发送远端粘贴按键。";
+                remoteCommands.Add(remotePaste);
+            }
+            else Shortcut("远端粘贴", "Ctrl+V", 0xA2, 0x56);
             Shortcut("远端撤销", "Ctrl+Z", 0xA2, 0x5A);
             Shortcut("远端保存", "Ctrl+S", 0xA2, 0x53);
             Shortcut("切换远端窗口", "Alt+Tab", 0xA4, 0x09);
@@ -118,6 +131,10 @@ namespace DirectDesk
                 if (!InputAllowed) return;
                 ReleaseAll(); keyboard.Explicit(keys);
             });
+            FormatShortcut(item,label,gesture);
+        }
+        private void FormatShortcut(MenuItem item,string label,string gesture)
+        {
             var row = new DockPanel { MinWidth = 222 };
             var hint = new TextBlock { Text = gesture, Foreground = Ui.Brush("MutedBrush"), Margin = new Thickness(16,0,0,0) };
             DockPanel.SetDock(hint, Dock.Right); row.Children.Add(hint); row.Children.Add(new TextBlock { Text = label });

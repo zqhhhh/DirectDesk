@@ -12,6 +12,7 @@ namespace DirectDesk
     internal sealed class DesktopClipboardListener : IDisposable
     {
         [DllImport("user32.dll")] internal static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern bool AddClipboardFormatListener(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern int GetMessageTime();
@@ -38,6 +39,20 @@ namespace DirectDesk
             if(data==null || data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing",false) || data.GetDataPresent(DataFormats.FileDrop,false)) return null;
             string text=data.GetData(DataFormats.UnicodeText,true) as string ?? data.GetData(DataFormats.Text,true) as string;
             return !string.IsNullOrEmpty(text) && Encoding.UTF8.GetByteCount(text)<=Packet.TextMax ? text : null;
+        }
+        internal static uint WritePaste(string value)
+        {
+            // Only an explicit, authorized paste may write. Keep this payload out
+            // of clipboard history and out of any automatic copy listener.
+            WorkbenchDialogs.CopyPrivate(value);
+            uint written=GetClipboardSequenceNumber();
+            try
+            {
+                if(written==0 || Clipboard.GetText(TextDataFormat.UnicodeText)!=value ||
+                   written!=GetClipboardSequenceNumber()) return 0;
+                return written;
+            }
+            catch(ExternalException) { return 0; } // Never retry a write after it was already committed.
         }
         internal static string TransferableText()
         {
@@ -67,7 +82,7 @@ namespace DirectDesk
     // intent ID, never to whichever member happened to be the last one to send input.
     internal sealed class RemoteTextCopy
     {
-        internal const long Probe=long.MinValue+4, ScopeProbe=long.MinValue+7;
+        internal const long Probe=long.MinValue+4, ScopeProbe=long.MinValue+7, PasteProbe=long.MinValue+8;
         private const uint Lifetime=3500;
         private sealed class Request
         {
@@ -140,6 +155,29 @@ namespace DirectDesk
             if(!item.Key || item.Notice==null) return;
             try { item.Notice(message); } catch(Exception) { /* The member may have disconnected. */ }
         }
+        private object pasteOwner;
+        private int pasteTime;
+        internal bool BeginPaste(object device)
+        {
+            lock(gate)
+            {
+                if(pending!=null && pending.Key && !Expired(pending)) return false;
+                // Give the foreground application time to consume the previous chord
+                // before a different controller can replace its text.
+                if(pasteOwner!=null && pasteOwner!=device && unchecked((uint)(Environment.TickCount-pasteTime))<250) return false;
+                pending=null;
+                return true;
+            }
+        }
+        internal bool ConfirmPaste(object device,uint sequence)
+        {
+            lock(gate)
+            {
+                if(sequence==0 || clipboardSequence==null || Sequence()!=sequence || pending!=null) return false;
+                lastWriter=pasteOwner=device; lastSequence=sequence; pasteTime=Environment.TickCount;
+                return true;
+            }
+        }
         internal bool CanPaste(object device)
         {
             lock(gate)
@@ -155,6 +193,7 @@ namespace DirectDesk
             lock(gate)
             {
                 if(lastWriter==device) lastWriter=null;
+                if(pasteOwner==device) pasteOwner=null;
                 if(pending==null || pending.Device!=device) return;
                 // An already-injected key can finish after the socket closes. Keep only a
                 // short-lived discard marker. No credentials, callback or clipboard data.
@@ -173,6 +212,7 @@ namespace DirectDesk
             {
                 if(device==null || (pending!=null && pending.Device==device)) pending=null;
                 if(device==null || lastWriter==device) lastWriter=null;
+                if(device==null || pasteOwner==device) pasteOwner=null;
             }
         }
         internal void Changed(int messageTime)
@@ -231,21 +271,51 @@ namespace DirectDesk
     // Runs on the viewer dispatcher. Preserve a newer local copy if a remote reply or Windows clipboard retry arrives late.
     internal sealed class LocalTextCopy
     {
-        private sealed class Request { internal int Id,Time; internal bool Files; internal uint LocalSequence; }
+        private sealed class Request
+        {
+            internal int Id,Time;
+            internal bool Files;
+            internal uint LocalSequence;
+            internal TaskCompletionSource<bool> Applied;
+        }
+        private Request keyboardCopy;
         private readonly List<Request> requests=new List<Request>();
         private readonly Func<uint> sequence;
         private readonly Action<string> write;
+        internal readonly Func<IDataObject> Read;
         private int next;
         internal Action<string> Skipped;
-        internal LocalTextCopy(Func<uint> getSequence,Action<string> writeText) { sequence=getSequence; write=writeText; }
-        internal int Begin(bool files=false)
+        internal LocalTextCopy(Func<uint> getSequence,Action<string> writeText,Func<IDataObject> read=null)
+        { sequence=getSequence; write=writeText; Read=read ?? Clipboard.GetDataObject; }
+        private uint? receivedSequence;
+        internal uint Sequence { get { return sequence(); } }
+        internal bool FromRemote { get { return receivedSequence.HasValue && receivedSequence.Value==Sequence; } }
+        internal Task<bool> PendingKeyboardCopy(uint current)
+        {
+            if(keyboardCopy==null || keyboardCopy.LocalSequence!=current) return null;
+            if(unchecked((uint)(Environment.TickCount-keyboardCopy.Time))>3500) return Task.FromResult(false);
+            return keyboardCopy.Applied.Task;
+        }
+        private void FinishKeyboardCopy(bool accepted)
+        {
+            if(keyboardCopy!=null) keyboardCopy.Applied.TrySetResult(accepted);
+            keyboardCopy=null;
+        }
+        internal int Begin(bool files=false,bool byKey=false)
         {
             requests.RemoveAll(r=>unchecked((uint)(Environment.TickCount-r.Time))>12000);
             if(requests.Count>=64) requests.RemoveAt(0);
-            if(next==int.MaxValue) { next=0; requests.Clear(); }
-            requests.Add(new Request {Id=++next,Time=Environment.TickCount,Files=files,LocalSequence=sequence()}); return next;
+            if(next==int.MaxValue) { next=0; Clear(); }
+            var item=new Request {Id=++next,Time=Environment.TickCount,Files=files,LocalSequence=sequence()};
+            if(byKey)
+            {
+                FinishKeyboardCopy(false);
+                item.Applied=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                keyboardCopy=item;
+            }
+            requests.Add(item); return next;
         }
-        internal void Clear() { requests.Clear(); }
+        internal void Clear() { requests.Clear(); receivedSequence=null; FinishKeyboardCopy(false); }
         internal Task<bool> Receive(int id,string text,Func<bool> allowed)
         {
             if(string.IsNullOrEmpty(text)) return Task.FromResult(false);
@@ -267,7 +337,8 @@ namespace DirectDesk
                         : "远端复制响应超时，请重新复制。");
                     return false;
                 }
-                publish(); uint applied=sequence();
+                publish(); uint applied=sequence(); receivedSequence=applied;
+                if(keyboardCopy!=null && keyboardCopy.Id<=id) FinishKeyboardCopy(true);
                 foreach(var other in requests.Where(r=>r.Id>id && r.LocalSequence==item.LocalSequence)) other.LocalSequence=applied;
                 requests.RemoveAll(r=>r.Id<=id); return true;
             });

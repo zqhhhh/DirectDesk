@@ -154,8 +154,11 @@ namespace DirectDesk
             {
                 var selection=Add("复制远端所选到本机    Ctrl+C",CopyRemoteSelection);
                 selection.ToolTip="选中远端文字或文件后使用。多人控制时，只回传到发起复制的电脑。";
-                var put=Add("本机文本 → 远端剪贴板",SendClipboard);
-                var get=Add("远端剪贴板文本 → 本机",()=>{
+                var paste=Add("粘贴本机文字到远端    Ctrl+V",PasteLocalText);
+                paste.ToolTip="点进远端输入框后，点击此处或按 Ctrl+V。多人控制时，所有人都能看到输入的内容。";
+                var put=Add("仅写入远端剪贴板",SendClipboard);
+                put.ToolTip="把本机文字放入远端剪贴板，不在当前输入框粘贴。";
+                var get=Add("读取远端剪贴板文字",()=>{
                     if(SharedClipboard) { CopyRemoteSelection(); return; }
                     manualCopy=localCopy.Begin(); session.Queue(Kind.ClipGet,new byte[0]); Say("正在读取远端文本 …");
                 });
@@ -164,8 +167,9 @@ namespace DirectDesk
                 send.ToolTip="先预览再输入到远端光标处，不覆盖其他成员的剪贴板。";
                 actions.Opened+=(s,e)=>{
                     selection.Visibility=session.AutomaticCopy ? Visibility.Visible : Visibility.Collapsed;
-                    selection.IsEnabled=InputAllowed;
+                    selection.IsEnabled=paste.IsEnabled=InputAllowed;
                     get.Visibility=put.Visibility=SharedClipboard ? Visibility.Collapsed : Visibility.Visible;
+                    get.IsEnabled=put.IsEnabled=InputAllowed;
                     send.Visibility=SharedClipboard ? Visibility.Visible : Visibility.Collapsed;
                     send.IsEnabled=InputAllowed;
                 };
@@ -300,7 +304,7 @@ namespace DirectDesk
             if (participants != null && participants.Length > 1) { stats.Text += "    ·    在线 " + participants.Length + " 人"; stats.ToolTip=cadenceHint+"\n"+string.Join("\n",participants); }
             if(SharedClipboard) stats.Text+=session.ClipboardScope<0 ? "    ·    建议更新共享端以区分复制" :
                 !session.AutomaticCopy ? "    ·    自动复制不可用" :
-                control.IsChecked==true ? "    ·    Ctrl+C 仅回传本机" : "    ·    键鼠操作已暂停";
+                control.IsChecked==true ? "    ·    Ctrl+C 复制到本机  ·  Ctrl+V 粘贴到远端" : "    ·    键鼠操作已暂停";
             UpdateDetails();
         }
         private void UpdateDetails()
@@ -313,6 +317,7 @@ namespace DirectDesk
             var participants = session.Participants;
             if (participants != null && participants.Length > 1) details.Text += "\n在线成员  " + string.Join("、",participants) + "  ·  共用远端桌面焦点";
             if(SharedClipboard && session.ClipboardScope==1 && session.AutomaticCopy) details.Text+="\n多人复制  选中远端文字或文件后按 Ctrl+C，回本机按 Ctrl+V。右键复制不会自动回传。";
+            if(session.CanControl && session.CanClipboard) details.Text+="\n文字粘贴  在本机复制，点进远端输入框按 Ctrl+V。可从「快捷键」选择只粘贴远端已有内容。";
             if(session.CanControl) details.Text+="\n文件剪贴板  "+(session.ClipboardFilesReady && session.CanFiles ? "可从远端复制文件到本机" : "本次连接未启用");
         }
         private void ApplyZoom()
@@ -370,10 +375,10 @@ namespace DirectDesk
             ReleaseAll(); keyboard.Explicit(new byte[]{0xA2,0x43});
             Say("正在复制远端所选内容到本机…");
         }
-        private void ArmRemoteCopy(bool files=false)
+        private void ArmRemoteCopy(bool files=false,bool byKey=false)
         {
             if(session.AutomaticCopy && InputAllowed)
-                session.Queue(Kind.ClipboardCopyIntent,BitConverter.GetBytes(localCopy.Begin(files && session.ClipboardFilesReady && session.CanFiles)));
+                session.Queue(Kind.ClipboardCopyIntent,BitConverter.GetBytes(localCopy.Begin(files && session.ClipboardFilesReady && session.CanFiles,byKey)));
         }
         private async void ReceiveCopiedText(int id,string text,bool automatic)
         {
@@ -426,16 +431,16 @@ namespace DirectDesk
         private async void SendClipboard()
         {
             try {
-                var text=await Ui.WithClipboardRetry(DesktopClipboardListener.TransferableText);
-                if(SharedClipboard) { if(InputAllowed) TypeText(text); return; }
-                if(closing || !online) return;
+                var text=await Ui.WithClipboardRetry(()=>ReadPasteText(localCopy.Read()));
+                if(closing || !online || !InputAllowed) return;
+                if(SharedClipboard) { Say("多人控制时，请在目标输入框按 Ctrl+V。"); return; }
                 session.Queue(Kind.ClipPut,Encoding.UTF8.GetBytes(text)); Say("正在发送本机文本 …");
             } catch(Exception e) { if(!closing && online) Say(Ui.Error(e)); }
         }
         private async void PreviewLocalText()
         {
             try {
-                var value=await Ui.WithClipboardRetry(DesktopClipboardListener.TransferableText);
+                var value=await Ui.WithClipboardRetry(()=>ReadPasteText(localCopy.Read()));
                 if(InputAllowed) TypeText(value);
             } catch(Exception ex) { if(!closing && online) Say(Ui.Error(ex)); }
         }
@@ -507,12 +512,13 @@ namespace DirectDesk
         internal void ForwardPointer(PointerAction action,ushort x,ushort y,int wheel)
         {
             if(!InputAllowed) return;
+            if(action!=PointerAction.Move) CancelPaste();
             if((action==PointerAction.LeftDown || action==PointerAction.LeftUp) && !SharedClipboard) ArmRemoteCopy();
             lastPointer=session.SendPointer(action,x,y,wheel);
         }
         private void ReleaseAll()
         {
-            keyboard.Reset();
+            CancelPaste(); keyboard.Reset();
             pressed = 0;
             lastPointer=0;
             if (surface.IsMouseCaptured) surface.ReleaseMouseCapture();
@@ -574,6 +580,7 @@ namespace DirectDesk
         }
         internal bool ForwardKey(byte vk,bool down,bool extended,ModifierKeys modifiers,bool repeat)
         {
+            if(down && !repeat) CancelPaste();
             return InputAllowed && keyboard.Physical(vk,down,extended,modifiers,repeat);
         }
     }

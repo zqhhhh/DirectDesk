@@ -70,7 +70,8 @@ namespace DirectDesk
                         actions.RaiseEvent(new RoutedEventArgs(ContextMenu.OpenedEvent));
                         var selected=(MenuItem)actions.Items[0];
                         Require(selected.IsEnabled && selected.Visibility==Visibility.Visible &&
-                            ((MenuItem)actions.Items[1]).Visibility==Visibility.Collapsed && ((MenuItem)actions.Items[2]).Visibility==Visibility.Collapsed,
+                            ((MenuItem)actions.Items[1]).Visibility==Visibility.Visible && ((MenuItem)actions.Items[1]).Header.ToString().Contains("Ctrl+V") &&
+                            ((MenuItem)actions.Items[2]).Visibility==Visibility.Collapsed && ((MenuItem)actions.Items[3]).Visibility==Visibility.Collapsed,
                             "multi-controller session offered a global clipboard action");
                         selected.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                         PumpUntil(()=>Volatile.Read(ref input.Released)==1,"session menu did not inject Ctrl+C");

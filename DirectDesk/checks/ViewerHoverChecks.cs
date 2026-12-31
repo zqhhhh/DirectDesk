@@ -59,16 +59,25 @@ namespace DirectDesk
                     PumpUntil(()=>peer.SeparateCursor && canvas.ActualWidth>100 && peer.Frames>0,"inactive viewer frame");
                     local.Show(); DisplayFocusWindow.Focus(local,text);
                     Require(!viewer.IsActive && !viewer.SystemShortcutsActive,"viewer unexpectedly active");
+                    PumpUntil(()=>canvas.IsVisible && canvas.IsArrangeValid && Mouse.Captured==null,"test canvas not ready after popup closed");
                     int moves=0; bool transientCursor=false;
+                    string trace="";
                     canvas.PreviewMouseMove+=(s,e)=>{
                         moves++;
+                        if(moves<=8) trace+=" ["+e.GetPosition(canvas)+" hover="+ViewerCursor.CanHover(canvas,e)+
+                            " over="+canvas.IsMouseOver+" captured="+(Mouse.Captured!=null)+" buttons="+e.LeftButton+"/"+e.RightButton+"/"+e.MiddleButton+"]";
                         transientCursor=canvas.IsMouseOver && canvas.Cursor!=null && canvas.Cursor!=Cursors.None;
                     };
                     ReportViewerMove(viewer,canvas,.31,.5);
                     ReportViewerMove(viewer,canvas,.5,.5);
                     // Windows has no hardware pointer on this station and resets IsMouseOver
                     // on the next dispatcher pass, so inspect the pointer during routing above.
-                    PumpUntil(()=>input.Sample().X>30000,"hover did not reach the inactive viewer through TLS");
+                    try { PumpUntil(()=>input.Sample().X>30000,"hover did not reach the inactive viewer through TLS"); }
+                    catch(Exception failure)
+                    {
+                        throw new InvalidOperationException(failure.Message+" moves="+moves+" active="+viewer.IsActive+
+                            " size="+canvas.RenderSize+" cursor="+input.Sample().X+","+input.Sample().Y+" frames="+peer.Frames+trace);
+                    }
                     Require(Math.Abs(input.Sample().X-32768)<640 && Math.Abs(input.Sample().Y-32768)<640 &&
                         moves>0 && transientCursor && input.Edges==0 &&
                         text.IsKeyboardFocused && !viewer.IsActive && !viewer.SystemShortcutsActive,"hover clicked, disappeared, missed the point or stole focus");
@@ -87,6 +96,8 @@ namespace DirectDesk
             try
             {
                 Ui.InstallTheme();
+                LocalPasteWindowCheck(root);
+                NegotiatedPasteWindowCheck(root);
                 RealRecentPopupCheck(Path.Combine(root,"picker"),output);
                 CheckInactiveHover(root);
                 MemberClipboardWindowCheck(root);

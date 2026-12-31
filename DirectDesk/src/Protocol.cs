@@ -154,7 +154,7 @@ namespace DirectDesk
         DeviceChallenge, DeviceSignature, ConnectionInfo, PairStart, PairChallenge, PairProof, PairToken, Participants, FrameRate, FilesStopped,
         CursorState, TrackedPointer, QuickPairStart, PasswordParameters, PasswordProof, PasswordAccepted,
         ClipboardCopyReady, ClipboardCopyIntent, ClipboardCopyResult, ClipboardFilesReady, ClipboardFileOffer, ClipboardFileDownload,
-        AudioHello, AudioReady, AudioPcm, AudioAck, AudioStopped, AudioPolicy, ClipboardScope
+        AudioHello, AudioReady, AudioPcm, AudioAck, AudioStopped, AudioPolicy, ClipboardScope, PasteReady, PasteText
     }
     internal static class DesktopFormat
     {
@@ -198,7 +198,7 @@ namespace DirectDesk
             int size = BitConverter.ToInt32(header, 1);
             var kind = (Kind)header[0];
             int maximum = kind == Kind.Frame ? FrameMax : kind==Kind.ClipboardCopyResult ? TextMax+4 :
-                (kind == Kind.ClipPut || kind == Kind.ClipData || kind == Kind.FileList || kind == Kind.FileChunk || kind==Kind.ClipboardFileOffer ? TextMax : 16384);
+                (kind == Kind.PasteText || kind == Kind.ClipPut || kind == Kind.ClipData || kind == Kind.FileList || kind == Kind.FileChunk || kind==Kind.ClipboardFileOffer ? TextMax : 16384);
             Check(size >= 0 && size <= limit && size <= maximum);
             return new Packet(kind, Exact(stream, size));
         }

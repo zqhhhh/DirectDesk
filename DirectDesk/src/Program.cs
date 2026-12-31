@@ -23,8 +23,8 @@ using Forms = System.Windows.Forms;
 [assembly: AssemblyDescription("个人 Windows 远程桌面与文件收发")]
 [assembly: AssemblyProduct("DirectDesk")]
 #if DIRECTDESK_NATIVE_ENGINE
-[assembly: AssemblyVersion("1.12.5.0")]
-[assembly: AssemblyFileVersion("1.12.5.0")]
+[assembly: AssemblyVersion("1.12.7.0")]
+[assembly: AssemblyFileVersion("1.12.7.0")]
 #else
 [assembly: AssemblyVersion("1.11.8.0")]
 [assembly: AssemblyFileVersion("1.11.8.0")]
@@ -508,6 +508,11 @@ namespace DirectDesk
             {
                 options.ReadClipboard = () => Window.Dispatcher.Invoke(new Func<string>(() => {
                     if (!Native.InteractiveDesktop()) throw new InvalidOperationException("远端已锁屏。"); return DesktopClipboardListener.TransferableText();
+                }));
+                options.PasteTarget=DesktopClipboardListener.GetForegroundWindow;
+                options.WritePaste = s => Window.Dispatcher.Invoke(new Func<uint>(() => {
+                    if (!Native.InteractiveDesktop()) throw new InvalidOperationException("远端已锁屏。");
+                    return DesktopClipboardListener.WritePaste(s);
                 }));
                 options.WriteClipboard = s => Window.Dispatcher.Invoke(new Action(() => {
                     if (!Native.InteractiveDesktop()) throw new InvalidOperationException("远端已锁屏。");
