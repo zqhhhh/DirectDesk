@@ -60,6 +60,15 @@ namespace DirectDesk
                     Test("independent clipboard gestures from two controllers",()=>MemberCopyCheck(directory));
                     app.Shutdown(); return 0;
                 }
+                if(args.Contains("--transfer-ui-only"))
+                {
+                    var app=new Application { ShutdownMode=ShutdownMode.OnExplicitShutdown };
+                    Ui.InstallTheme();
+                    Test("clipboard file progress, queued cancellation and retry",()=>FileClipboardWindowCheck(directory));
+                    Test("file upload/download progress and retry",()=>FileBatchCheck(directory));
+                    Test("local import progress, cancellation, collision and empty files",()=>ImportProgressCheck(directory));
+                    app.Shutdown(); return 0;
+                }
                 if(args.Contains("--member-copy-only"))
                 {
                     Test("delayed clipboard events, competing changes and disconnect",DelayedClipboardCheck);
@@ -591,6 +600,7 @@ namespace DirectDesk
                 Test("upgrade of exchange defaults and persistence of individual opt-outs",()=>ExchangePrefsCheck(directory));
                 Test("recent connection controls, fresh password and trust revocation",() => RecentConnectionsWindowCheck(directory));
                 Test("multiple files, transfer progress, cancellation and recovery",() => FileBatchCheck(directory));
+                Test("local import progress, cancellation, collision and empty files",()=>ImportProgressCheck(directory));
                 Test("mixed desktop, explicit collaboration and gesture ownership",()=>MixedCollaborationCheck(directory));
                 Test("independent simultaneous approvals and four reserved seats",()=>PendingSeatsCheck(directory));
                 Test("live collaboration switch in the workbench",()=>LiveCollaborationUiCheck(directory));

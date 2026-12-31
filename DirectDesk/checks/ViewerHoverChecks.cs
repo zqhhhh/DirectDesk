@@ -36,6 +36,15 @@ namespace DirectDesk
                 InputManager.Current.ProcessInput(input);
             }
         }
+        private static void WaitForIdlePointer(Border canvas)
+        {
+            // WPF samples the button state even for this test process's synthetic
+            // moves. A pressed button is a drag, which the viewer refuses by design.
+            PumpUntil(()=>canvas.IsVisible && canvas.IsArrangeValid && Mouse.Captured==null &&
+                Mouse.LeftButton==MouseButtonState.Released && Mouse.RightButton==MouseButtonState.Released &&
+                Mouse.MiddleButton==MouseButtonState.Released && Mouse.XButton1==MouseButtonState.Released &&
+                Mouse.XButton2==MouseButtonState.Released,"the hover fixture needs an idle pointer");
+        }
         private static void CheckInactiveHover(string directory)
         {
             DisplayFocusWindow.RequirePrivateStation();
@@ -59,7 +68,7 @@ namespace DirectDesk
                     PumpUntil(()=>peer.SeparateCursor && canvas.ActualWidth>100 && peer.Frames>0,"inactive viewer frame");
                     local.Show(); DisplayFocusWindow.Focus(local,text);
                     Require(!viewer.IsActive && !viewer.SystemShortcutsActive,"viewer unexpectedly active");
-                    PumpUntil(()=>canvas.IsVisible && canvas.IsArrangeValid && Mouse.Captured==null,"test canvas not ready after popup closed");
+                    WaitForIdlePointer(canvas);
                     int moves=0; bool transientCursor=false;
                     string trace="";
                     canvas.PreviewMouseMove+=(s,e)=>{
@@ -81,6 +90,7 @@ namespace DirectDesk
                     Require(Math.Abs(input.Sample().X-32768)<640 && Math.Abs(input.Sample().Y-32768)<640 &&
                         moves>0 && transientCursor && input.Edges==0 &&
                         text.IsKeyboardFocused && !viewer.IsActive && !viewer.SystemShortcutsActive,"hover clicked, disappeared, missed the point or stole focus");
+                    WaitForIdlePointer(canvas);
                     ReportViewerMove(viewer,canvas,.72,.50);
                     PumpUntil(()=>input.Sample().X>44500,"second hover stalled");
                     Require(text.IsKeyboardFocused && input.Edges==0 && !viewer.IsActive,"motion transferred keyboard ownership");
@@ -96,6 +106,7 @@ namespace DirectDesk
             try
             {
                 Ui.InstallTheme();
+                TransferNoticeCheck(output);
                 LocalPasteWindowCheck(root);
                 NegotiatedPasteWindowCheck(root);
                 RealRecentPopupCheck(Path.Combine(root,"picker"),output);

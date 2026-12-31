@@ -170,7 +170,7 @@ namespace DirectDesk
                             if(!string.IsNullOrEmpty(preview))
                             {
                                 Checks.InteractionWindowChecks(directory,preview);
-                                Stage("verified local text paste, legacy acknowledgements, two-member direct paste into a Windows edit control, recent popup at 720 and 960, inactive WPF mouse movement through TLS, dual-window focus and two controllers using the private station clipboard");
+                                Stage("verified nonactivating file progress, compact view, ETA, cancellation and completion, local text paste, legacy acknowledgements, two-member direct paste into a Windows edit control, recent popup at 720 and 960, inactive WPF mouse movement through TLS, dual-window focus and two controllers using the private station clipboard");
                                 return;
                             }
                             Verify(directory);

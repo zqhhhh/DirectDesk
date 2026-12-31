@@ -33,7 +33,7 @@ namespace DirectDesk
 
         private bool UpdateSessionOpen()
         {
-            return loadingShare || pending!=null || pairingSocket!=null || viewer!=null || nativeRustViewer!=null || wall.Count>0 ||
+            return loadingShare || importWork!=null || pending!=null || pairingSocket!=null || viewer!=null || nativeRustViewer!=null || wall.Count>0 ||
                 fileWindows.Count>0 || !T<Button>("Connect").IsEnabled;
         }
         private const string BusyUpdate="当前有连接或文件会话。结束后再点「立即更新」，即可重启到新版。";

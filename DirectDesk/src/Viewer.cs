@@ -108,7 +108,7 @@ namespace DirectDesk
         private readonly LocalTextCopy localCopy;
         private readonly Action<ClipboardFileOffer,Func<int,Task<string>>> publishFiles;
         private readonly Action<ClipboardFileOffer> revokeFiles;
-        private readonly HashSet<ClipboardDownloads> clipboardTransfers=new HashSet<ClipboardDownloads>();
+        private readonly Dictionary<ClipboardDownloads,TransferNotice> clipboardTransfers=new Dictionary<ClipboardDownloads,TransferNotice>();
         private ClipboardDownloads fileCopy;
         private int manualCopy;
         private int selectedMonitor, announcedMonitor = -1, pressed;
@@ -184,8 +184,8 @@ namespace DirectDesk
                 fileMenu.ToolTip="两端使用 1.8.0 或更高版本并获准文件剪贴板时，也可以从远端桌面直接复制文件到本机。";
                 session.FileAccessStopped = () => Post(() => {
                     fileMenu.IsEnabled = false;
-                    StopFileCopies();
-                    if (files != null) files.Close();
+                    StopFileCopies(SessionFilePermission.StopMessage);
+                    if (files != null) files.Interrupt(SessionFilePermission.StopMessage);
                     Say(SessionFilePermission.StopMessage);
                 });
             }
@@ -227,7 +227,7 @@ namespace DirectDesk
                 int rate = (int)rates.SelectedItem; session.SetFrameRate(rate);
                 if (FrameRateSelected != null) FrameRateSelected(rate);
             };
-            control.Unchecked += (s,e) => { localCopy.Clear(); StopFileCopies(); EndCanvasInput(); RefreshCursor(); };
+            control.Unchecked += (s,e) => { localCopy.Clear(); StopFileCopies("键鼠操作已关闭，文件复制已停止。"); EndCanvasInput(); RefreshCursor(); };
             control.Checked += (s,e) => { ReleaseAll(); RefreshKeyboardCapture(); RefreshCursor(); };
             WireInput();
             session.MonitorChanged = m => Dispatcher.Invoke(new Action(() => { announcedMonitor = m; ResetCursor(); }));
@@ -280,7 +280,10 @@ namespace DirectDesk
             catch (Exception e) { reason = Ui.Error(e); }
             if (closing) return;
             CloseAudioUi();
-            systemKeys.Disable(); ReleaseAll(); online = false; localCopy.Clear(); StopFileCopies(); timer.Stop(); if (files != null) files.Close(); image.Source = null; ResetCursor();
+            systemKeys.Disable(); ReleaseAll(); online = false; localCopy.Clear(); timer.Stop();
+            StopFileCopies("连接已断开，请重新连接后复制。");
+            if (files != null) files.Interrupt("连接已断开，请重新连接后传输。");
+            image.Source = null; ResetCursor();
             if(secondDisplayWindow!=null) secondDisplayWindow.Close(); UpdateDisplayFrames(); UpdateDisplayControls();
             details.Visibility = Visibility.Collapsed; actions.IsOpen = false;
             keyboardMenu.IsOpen = false;
@@ -397,12 +400,22 @@ namespace DirectDesk
             ClipboardDownloads next=null;
             try
             {
+                var notice=new TransferNotice(this,TransferKind.Clipboard,()=>CancelFileCopy(next));
                 next=new ClipboardDownloads(offer,invite,session.Ticket,session.StorageDirectory,
-                    message=>Post(()=>{ if(online && clipboardTransfers.Contains(next)) Say(message); }));
+                    (p,verified)=>Post(()=>{
+                        if(!online || !clipboardTransfers.ContainsKey(next)) return;
+                        notice.Update(p,verified);
+                        if(verified) Say("已校验 "+p.Name+"，交由 Windows 粘贴。");
+                        else Say("正在接收 "+p.Name+" · "+FileExchange.Size(p.BatchBytes)+" / "+FileExchange.Size(p.BatchSize));
+                    }),
+                    message=>Post(()=>{
+                        if(!online || !clipboardTransfers.ContainsKey(next)) return;
+                        notice.Stopped(false,message); Say(message);
+                    }));
                 bool applied=await localCopy.ReceiveFiles(offer.RequestId,()=>{
                     publishFiles(offer,next.GetFile);
                     RetireCurrentFileCopy();
-                    fileCopy=next; clipboardTransfers.Add(next);
+                    fileCopy=next; clipboardTransfers.Add(next,notice);
                 },()=>!closing && online && session.CanFiles && session.CanClipboard && control.IsChecked==true);
                 if(applied)
                 {
@@ -418,15 +431,38 @@ namespace DirectDesk
             var old=fileCopy; fileCopy=null;
             if(old!=null) RetireBatch(old,false);
         }
-        private async void RetireBatch(ClipboardDownloads batch,bool abort)
+        private void CancelFileCopy(ClipboardDownloads batch)
         {
+            TransferNotice notice;
+            if(!clipboardTransfers.TryGetValue(batch,out notice)) return;
+            // A newer Ctrl+C may already own the clipboard. Only revoke this exact offer.
+            bool current=fileCopy==batch;
+            if(current) fileCopy=null;
+            clipboardTransfers.Remove(batch);
+            RetireBatch(batch,true);
+            if(current) RevokeOffer(batch);
+            notice.Stopped(true,"需要重试时，请重新复制文件。");
+            Say("已取消本次文件接收。");
+        }
+        private async void RetireBatch(ClipboardDownloads batch,bool abort,string reason=null)
+        {
+            TransferNotice notice;
+            if(abort && clipboardTransfers.TryGetValue(batch,out notice))
+            {
+                clipboardTransfers.Remove(batch);
+                if(reason==null) notice.Dismiss(); else notice.Interrupt(reason);
+            }
             try { await batch.Retire(abort); } finally { clipboardTransfers.Remove(batch); }
         }
-        private void StopFileCopies()
+        private void RevokeOffer(ClipboardDownloads batch)
+        {
+            try { revokeFiles(batch.Offer); } catch(Exception) { /* Another application may be using the clipboard. */ }
+        }
+        private void StopFileCopies(string reason=null)
         {
             var old=fileCopy; fileCopy=null;
-            foreach(var batch in new List<ClipboardDownloads>(clipboardTransfers)) RetireBatch(batch,true);
-            if(old!=null) try { revokeFiles(old.Offer); } catch(Exception) { /* Another application may be using the clipboard. */ }
+            foreach(var batch in new List<ClipboardDownloads>(clipboardTransfers.Keys)) RetireBatch(batch,true,reason);
+            if(old!=null) RevokeOffer(old);
         }
         private async void SendClipboard()
         {

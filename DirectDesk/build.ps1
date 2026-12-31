@@ -50,7 +50,7 @@ if($NativeEngine) {
     $digest=Join-Path $outDir 'NativeEngine.sha256'
     [IO.File]::WriteAllText($digest,(Get-FileHash -LiteralPath $installed).Hash,[Text.Encoding]::ASCII)
     $nativeManifest=Join-Path $outDir 'native-app.manifest'
-    $content=[IO.File]::ReadAllText($manifest).Replace('version="1.11.8.0"','version="1.12.7.0"')
+    $content=[IO.File]::ReadAllText($manifest).Replace('version="1.11.8.0"','version="1.12.8.0"')
     [IO.File]::WriteAllText($nativeManifest,$content,[Text.UTF8Encoding]::new($false))
     $manifest=$nativeManifest
     $nativeResources=@('/define:DIRECTDESK_NATIVE_ENGINE',('/resource:'+$digest+',DirectDesk.NativeEngineDigest'))
@@ -67,6 +67,7 @@ $common = @('/nologo','/platform:x64','/optimize+','/unsafe+','/codepage:65001',
     ('/resource:' + (Join-Path $PSScriptRoot 'vendor\QRCoder\QRCoder.dll') + ',DirectDesk.QRCoder.dll'),
     ('/resource:' + (Join-Path $PSScriptRoot 'src\Main.xaml') + ',DirectDesk.Main.xaml'),
     ('/resource:' + (Join-Path $PSScriptRoot 'src\Theme.xaml') + ',DirectDesk.Theme.xaml'),
+    ('/resource:' + (Join-Path $PSScriptRoot 'src\TransferCard.xaml') + ',DirectDesk.TransferCard.xaml'),
     ('/resource:' + (Join-Path $PSScriptRoot 'src\UpdatePublisher.xml') + ',DirectDesk.UpdatePublisher')) + $nativeResources + $updateResources + $refs
 $app = Join-Path $outDir 'DirectDesk.exe'
 & $compiler @common '/target:winexe' '/main:DirectDesk.Program' ("/out:" + $app) @sources

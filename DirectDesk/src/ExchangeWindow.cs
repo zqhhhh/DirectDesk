@@ -24,6 +24,7 @@ namespace DirectDesk
         private readonly ProgressBar bar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 6, Margin = new Thickness(0,8,0,0) };
         private CancellationTokenSource operation;
         private FileBatch remaining;
+        private TransferNotice transfer;
         private bool closing;
 
         IntPtr Forms.IWin32Window.Handle { get { return new WindowInteropHelper(this).Handle; } }
@@ -45,7 +46,7 @@ namespace DirectDesk
             panel.Children.Add(list); AutomationProperties.SetName(list,"远端收发文件"); AutomationProperties.SetName(bar,"整个传输队列的进度");
             send.Click += (s,e) => PickUploads(); get.Click += (s,e) => PickDestination();
             retry.Click += (s,e) => { var batch = remaining; if (batch != null) RunBatch(() => batch); };
-            cancel.Click += (s,e) => { if (operation != null) { cancel.IsEnabled = false; operation.Cancel(); } };
+            cancel.Click += (s,e) => CancelOperation(operation);
             refresh.Click += (s,e) => LoadList(null);
             list.MouseDoubleClick += (s,e) => {
                 var source=e.OriginalSource as DependencyObject;
@@ -59,8 +60,20 @@ namespace DirectDesk
             };
             list.Drop += (s,e) => { e.Handled = true; AcceptDroppedFiles(e.Data); };
             Loaded += (s,e) => LoadList(null);
-            Closed += (s,e) => { closing = true; if (operation != null) operation.Cancel(); };
+            Closed += (s,e) => { closing = true; if (transfer != null) transfer.Dismiss(); CancelOperation(operation); };
             SetControls();
+        }
+        internal void Interrupt(string reason)
+        {
+            if (closing) return;
+            if (transfer != null) { transfer.Interrupt(reason); transfer = null; }
+            Close();
+        }
+        private void CancelOperation(CancellationTokenSource work)
+        {
+            if (work == null || work != operation || work.IsCancellationRequested) return;
+            cancel.IsEnabled = false;
+            work.Cancel();
         }
         private void SetControls()
         {
@@ -113,6 +126,7 @@ namespace DirectDesk
         {
             if (operation != null || closing) return;
             remaining = null;
+            if (transfer != null) { transfer.Dismiss(); transfer = null; }
             var work = Begin("正在准备文件…",true);
             FileBatch batch = null; int before = 0;
             string message;
@@ -124,7 +138,10 @@ namespace DirectDesk
                     batch.Transfer(invite,ticket,work.Token,p => Dispatcher.BeginInvoke(new Action(() => {
                         if (closing || work != operation || work.IsCancellationRequested) return;
                         info.Text = (batch.Uploading ? "正在上传 " : "正在下载 ") + p.Index + " / " + p.Count + "  ·  " + p.Name;
-                        bar.Value = p.Percent;
+                        if (transfer == null) transfer = new TransferNotice(this,batch.Uploading ? TransferKind.Upload : TransferKind.Download,
+                            () => CancelOperation(work));
+                        transfer.Update(p);
+                        bar.Value = Math.Min(99,p.Percent);
                         string filePercent = p.FileSize == 0 ? "0 B" : (100.0*p.FileBytes/p.FileSize).ToString("0") + "%";
                         metrics.Text = "本文件 " + filePercent + "  ·  总计 " + FileExchange.Size(p.BatchBytes) + " / " +
                             FileExchange.Size(p.BatchSize) + (p.BytesPerSecond > 0 ? "  ·  均速 " + FileExchange.Size(p.BytesPerSecond) + "/秒" : "");
@@ -132,10 +149,13 @@ namespace DirectDesk
                 });
                 message = (batch.Uploading ? "已上传并校验 " : "已下载并校验 ") + batch.Count + " 个文件。";
                 if (batch.Count == 1) message += "  " + batch.LastSaved;
+                if (!closing && transfer != null) transfer.Complete();
             }
             catch (Exception ex)
             {
                 message = work.IsCancellationRequested ? "已取消传输。" : "传输已停止。" + Ui.Error(ex);
+                if (!closing && transfer != null) transfer.Stopped(work.IsCancellationRequested,
+                    work.IsCancellationRequested ? "可在文件收发窗口继续剩余文件。" : Ui.Error(ex));
                 if (batch != null && batch.Completed < batch.Count)
                 {
                     remaining = batch;

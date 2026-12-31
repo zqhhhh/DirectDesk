@@ -16,7 +16,12 @@ namespace DirectDesk
         private readonly Link link;
         private readonly byte[] ticket;
         private readonly string cacheRoot;
-        private readonly Action<string> status;
+        private readonly Action<FileTransferProgress,bool> progress;
+        private readonly Action<string> failure;
+        private readonly long total;
+        // Only the current lane holder changes the counters. Cached stream reads do not count twice.
+        private int verified;
+        private long verifiedBytes, activeMilliseconds;
         private readonly SemaphoreSlim lane=new SemaphoreSlim(1);
         private readonly CancellationTokenSource stop=new CancellationTokenSource();
         private readonly Dictionary<int,Task<string>> downloads=new Dictionary<int,Task<string>>();
@@ -25,11 +30,19 @@ namespace DirectDesk
         private FileStream lease;
         private Task retirement;
 
-        internal ClipboardDownloads(ClipboardFileOffer offer,Link host,byte[] sessionTicket,string profile,Action<string> report)
+        internal ClipboardDownloads(ClipboardFileOffer offer,Link host,byte[] sessionTicket,string profile,
+            Action<FileTransferProgress,bool> report,Action<string> failed)
         {
             Offer=offer; link=host; ticket=sessionTicket;
             cacheRoot=Path.Combine(profile,"ClipboardCache");
-            status=report;
+            total=offer.Files.Sum(f=>f.Length);
+            progress=report; failure=failed;
+        }
+        private void Report(SharedFile item,long done,long elapsed,bool confirmed)
+        {
+            long bytes=verifiedBytes+done;
+            long rate=elapsed>0 ? (long)(bytes*1000.0/elapsed) : 0;
+            progress(new FileTransferProgress(item.Name,verified+1,Offer.Files.Length,done,item.Length,bytes,total,rate),confirmed);
         }
         internal Task<string> GetFile(int index)
         {
@@ -55,25 +68,30 @@ namespace DirectDesk
             try
             {
                 cancel.ThrowIfCancellationRequested();
+                Report(item,0,activeMilliseconds,false);
                 if(lease==null) OpenCache();
                 var drive=new DriveInfo(Path.GetPathRoot(directory));
                 if(drive.AvailableFreeSpace<item.Length) throw new IOException("本机磁盘空间不足，无法暂存 "+item.Name+"。");
                 var timer=Stopwatch.StartNew();
-                status("正在接收 "+item.Name+" · "+FileExchange.Size(item.Length));
+                long last=-160;
                 using(var file=new FileClient(link,ticket))
                 {
                     string path=file.DownloadClipboardFile(Offer,index,directory,(done,total)=>{
-                        if(timer.ElapsedMilliseconds<300) return;
-                        timer.Restart();
-                        status("正在接收 "+item.Name+" · "+FileExchange.Size(done)+" / "+FileExchange.Size(total));
+                        long now=timer.ElapsedMilliseconds;
+                        if(done==0 || (now-last<160 && done!=total)) return;
+                        last=now;
+                        Report(item,done,activeMilliseconds+now,false);
                     },cancel);
-                    status("已校验 "+item.Name+"，Windows 正在粘贴。");
+                    activeMilliseconds+=timer.ElapsedMilliseconds;
+                    Report(item,item.Length,activeMilliseconds,true);
+                    verifiedBytes+=item.Length;
+                    verified++;
                     return path;
                 }
             }
             catch(Exception e)
             {
-                if(!cancel.IsCancellationRequested) status("文件粘贴失败。"+Ui.Error(e));
+                if(!cancel.IsCancellationRequested) failure("文件粘贴失败。"+Ui.Error(e));
                 throw;
             }
         }

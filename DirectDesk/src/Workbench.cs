@@ -648,39 +648,53 @@ namespace DirectDesk
             var list = T<ListBox>("LocalFiles"); list.ItemsSource = rows; list.Visibility = rows.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             T<TextBlock>("FileStatus").Text = rows.Count == 0 ? "收发文件夹为空。添加的文件可供已获文件权限的设备下载。" : "最近的 " + rows.Count + " 个文件";
         }
-        private async void AddLocalFiles()
+        private System.Threading.CancellationTokenSource importWork;
+        private TransferNotice importNotice;
+        private void AddLocalFiles()
         {
             var pick = new OpenFileDialog { Title = "添加到本机收发文件夹", Multiselect = true, CheckFileExists = true };
-            if (pick.ShowDialog(Window) != true) return;
-            var files = pick.FileNames; var add = T<Button>("ImportFile"); add.IsEnabled = false;
+            if (pick.ShowDialog(Window) == true) ImportLocalFiles(pick.FileNames);
+        }
+        internal async void ImportLocalFiles(string[] files)
+        {
+            if (closing || importWork != null) return;
+            var add = T<Button>("ImportFile"); add.IsEnabled = false;
+            if(importNotice!=null) importNotice.Dismiss();
+            var work = importWork = new System.Threading.CancellationTokenSource();
+            var notice = importNotice = new TransferNotice(Window,TransferKind.Import,()=>{
+                if (work == importWork) work.Cancel();
+            });
             try
             {
-                await Task.Run(() => {
-                    Directory.CreateDirectory(ExchangeDirectory);
-                    foreach (string path in files)
-                    {
-                        var source = new FileInfo(path); if (!FileExchange.Listed(source)) throw new IOException("文件无法加入收发文件夹。");
-                        if (string.Equals(source.DirectoryName,ExchangeDirectory,StringComparison.OrdinalIgnoreCase)) continue;
-                        string temp = FileExchange.TempFile(ExchangeDirectory);
-                        try { File.Copy(path,temp); FileExchange.Place(temp,ExchangeDirectory,source.Name); }
-                        finally { if (File.Exists(temp)) File.Delete(temp); }
-                    }
-                });
-                if (!closing) { UpdateLocalFiles(); Feedback("文件已加入收发文件夹。"); }
+                int count=await Task.Run(()=>LocalFileImport.Copy(files,ExchangeDirectory,work.Token,
+                    p=>Post(()=>{ if(work==importWork && !work.IsCancellationRequested) notice.Update(p); })));
+                if (!closing)
+                {
+                    notice.Complete(); UpdateLocalFiles();
+                    Feedback(count==0 ? "所选文件已在收发文件夹中。" : "文件已加入收发文件夹。");
+                }
             }
-            catch (Exception ex) { if (!closing) { UpdateLocalFiles(); Feedback(Ui.Error(ex)); } }
-            finally { if (!closing) add.IsEnabled = true; }
+            catch (Exception ex)
+            {
+                if (!closing)
+                {
+                    string message=work.IsCancellationRequested ? "已取消添加，已完成的文件会保留。" : Ui.Error(ex);
+                    notice.Stopped(work.IsCancellationRequested,message); Feedback(message);
+                    try { UpdateLocalFiles(); } catch(IOException) { } catch(UnauthorizedAccessException) { }
+                }
+            }
+            finally { importWork=null; work.Dispose(); if (!closing) add.IsEnabled = true; }
         }
         private void OpenFilesOnly(ViewerConnection connection,Link link)
         {
             var files = new ExchangeWindow(link,connection.Ticket) { Owner = Window }; fileWindows.Add(files);
-            connection.FileAccessStopped = () => Post(() => { if (files.IsVisible) files.Close(); Feedback(SessionFilePermission.StopMessage); });
+            connection.FileAccessStopped = () => Post(() => { if (files.IsVisible) files.Interrupt(SessionFilePermission.StopMessage); Feedback(SessionFilePermission.StopMessage); });
             files.Closed += (s,e) => { fileWindows.Remove(files); connection.Dispose(); };
             files.Show();
             Task.Run(() => {
                 try { connection.Receive(bytes => { throw new InvalidDataException("文件模式不接收屏幕画面。"); }); }
                 catch (Exception) { }
-                finally { Post(() => { if (files.IsVisible) { files.Close(); Feedback("文件专用连接已结束。"); } }); }
+                finally { Post(() => { if (files.IsVisible) { files.Interrupt("文件专用连接已结束。"); Feedback("文件专用连接已结束。"); } }); }
             });
         }
         private bool CanAddTile(IPEndPoint target)
@@ -727,6 +741,8 @@ namespace DirectDesk
         private void CloseWorkbench()
         {
             passwordTimer.Stop();
+            if(importNotice!=null) importNotice.Dismiss();
+            if(importWork!=null) importWork.Cancel();
             if (pairingSocket != null) pairingSocket.Close();
             foreach (var item in wall.Values) item.Dispose();
             foreach (var files in fileWindows.ToArray()) files.Close();

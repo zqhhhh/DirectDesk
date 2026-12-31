@@ -104,6 +104,8 @@ namespace DirectDesk
                 var data = new DataObject(); data.SetData(DataFormats.FileDrop,new[] { u,v });
                 window.AcceptDroppedFiles(data);
                 PumpUntil(() => list.Items.Count == 5 && actions[0].IsEnabled && state.Text.Contains("已上传并校验 2"),"dropped files or list refresh");
+                Require(TransferCards().Length==1 && CardText(TransferCards()[0],"Heading")=="上传完成" &&
+                    CardText(TransferCards()[0],"Percent")=="100%","batch upload notification was not confirmed");
                 var one = list.Items.Cast<SharedFile>().Single(f => f.Name == "from-drop-a.txt");
                 var two = list.Items.Cast<SharedFile>().Single(f => f.Name == "from-drop-b.txt");
                 list.SelectedItems.Clear(); list.SelectedItems.Add(one); list.SelectedItems.Add(two);
@@ -112,9 +114,13 @@ namespace DirectDesk
                 File.Delete(Path.Combine(shared,two.Name));
                 window.DownloadFilesTo(list.SelectedItems.Cast<SharedFile>().ToArray(),output);
                 PumpUntil(() => retry.IsVisible && state.Text.Contains("已确认 1 / 2"),"queue did not report confirmed count on failure");
+                Require(TransferCards().Length==1 && CardText(TransferCards()[0],"Heading")=="传输未完成" &&
+                    CardText(TransferCards()[0],"Percent")!="100%","failed download displayed success");
                 File.WriteAllText(Path.Combine(shared,two.Name),"changed on retry");
                 retry.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 PumpUntil(() => !retry.IsVisible && actions[0].IsEnabled && state.Text.Contains("已下载并校验 2"),"failed file did not retry");
+                Require(TransferCards().Length==1 && CardText(TransferCards()[0],"Heading")=="下载完成" &&
+                    CardText(TransferCards()[0],"Index")=="2 / 2","retry did not replace the failed notification");
                 Require(Directory.GetFiles(output).Length == 2 && File.ReadAllText(Path.Combine(output,one.Name)) == "one" &&
                     File.ReadAllText(Path.Combine(output,two.Name)) == "changed on retry","retry repeated a completed file");
                 File.Delete(Path.Combine(shared,one.Name));
@@ -133,8 +139,19 @@ namespace DirectDesk
                         string first = Path.Combine(root,"close-a.txt"), second = Path.Combine(root,"close-b.txt");
                         File.WriteAllText(first,"close the window"); File.WriteAllText(second,"still queued");
                         var dropped = new DataObject(); dropped.SetData(DataFormats.FileDrop,new[] { first,second });
-                        window.AcceptDroppedFiles(dropped); PumpUntil(() => receiving.IsSet,"upload did not reach its first file");
+                        window.AcceptDroppedFiles(dropped); PumpUntil(() => receiving.IsSet && TransferCards().Length==1,"upload did not reach its first file");
+                        var upload=TransferCards().Single();
+                        Require(CardText(upload,"Heading")=="正在上传文件","missing upload popup");
+                        ClickCard(upload,"Cancel");
+                        PumpUntil(()=>retry.IsVisible && state.Text.Contains("已取消传输"),"cancel from progress window did not stop upload");
+                        Require(CardText(upload,"Heading")=="已取消传输","wrong cancel feedback");
+                        release.Set();
+                        Until(()=>Directory.GetFiles(shared,"*.part").Length==0,"canceled upload left a partial file");
+                        receiving.Reset(); release.Reset();
+                        retry.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        PumpUntil(()=>receiving.IsSet && TransferCards().Length==1,"restarted upload did not present a new progress window");
                         window.Close(); release.Set();
+                        Require(TransferCards().Length==0,"popup remained after closing file window");
                         Until(() => Directory.GetFiles(shared,"*.part").Length == 0,"closing the window left partial data");
                         Require(!File.Exists(Path.Combine(shared,"close-a.txt")) && !File.Exists(Path.Combine(shared,"close-b.txt")),"closing the window left the queue running");
                     }
